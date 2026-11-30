@@ -493,10 +493,10 @@ Info.plist declares Kiled an **Alternate** editor for text, source code and fold
 With, drops on the Dock icon, `open -a`), so it never takes a file type from the app that has
 it, and folder-access strings for Desktop, Documents, Downloads and volumes.
 
-**The icon** is killi's latest, made a sibling (`docs/icon.svg` is the source): the same navy
-squircle, the same iced square on its blue shadow, red stick, highlight, cheek and orange
-spark — with code lines and an I-beam text cursor in the same dark strokes where killi has
-its `>_`.
+**The icon** is Kiled's mark in Kil's and Tap's grain construction (`docs/icon.svg` is the
+source, rendered by `rsvg-convert` into `packaging/app-icon.png` and `docs/icon.png`): three
+code lines and the I-beam text cursor as squares on a 26 px pitch, lit from above in five
+mint tones, a few embers drifting round, on the same night plate (Apple's grid, 824 of 1024).
 
 ---
 

@@ -6,6 +6,11 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.0.14 — 2026-11-30
+
+- **A new icon**, in the grain construction of Kil's and Tap's: three code lines and the I-beam
+  cursor as lit squares on a night plate, in mint.
+
 ## 0.0.13 — 2026-11-18
 
 - Path completion in Go to File now matches fuzzily, not by prefix: `kli` lists `.killi`
