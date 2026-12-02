@@ -6,5 +6,7 @@ mod env;
 pub mod protocol;
 mod transport;
 
-pub use client::{Client, Event};
+pub use client::{
+    CONTENT_MODIFIED, Client, Event, REQUEST_CANCELLED, Request, RequestError, STOPPED,
+};
 pub use env::{find_program, find_server, login_path, server_path};

@@ -61,7 +61,7 @@ struct Session {
 fn open(server: &str, root: &Path, file: &str, language_id: &str) -> Option<Session> {
     let spec: &Server = language::SERVERS.iter().find(|spec| spec.name == server)?;
     let path = search_path();
-    let Some(program) = find_server(spec, root, &path) else {
+    let Some(program) = find_server(spec, Some(root), &path) else {
         eprintln!("skipped: {server} isn't installed");
         return None;
     };

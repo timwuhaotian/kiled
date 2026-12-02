@@ -115,8 +115,8 @@ pub struct Server {
     pub install: &'static str,
     /// Files whose folder is a project root for it, when no folder is open.
     pub root_markers: &'static [&'static str],
-    /// The npm package it comes in, if it does: the project's own install is preferred, and
-    /// an older major version than this is passed over.
+    /// The npm package it comes in, if it does: an older major version than this is passed
+    /// over, and the open folder's own install is a fallback when `PATH` has none.
     pub npm: Option<(&'static str, u32)>,
 }
 

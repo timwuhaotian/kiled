@@ -4,13 +4,13 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    io::Read,
+    io::{BufRead, BufReader},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{language::Server, sys};
@@ -36,25 +36,42 @@ pub fn login_path() -> Option<OsString> {
         .process_group(0)
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
+    let deadline = Instant::now() + SHELL_TIMEOUT;
     let (done, output) = mpsc::channel();
     let _ = thread::Builder::new()
         .name("login-path".into())
         .spawn(move || {
-            let mut text = String::new();
-            let _ = stdout.read_to_string(&mut text);
-            let _ = done.send(text);
+            let _ = done.send(marked(BufReader::new(stdout)));
         });
-    let text = output.recv_timeout(SHELL_TIMEOUT);
-    if text.is_err() {
-        // Not reaped yet, so the group is still the shell's.
-        let _ = sys::kill_group(child.id(), libc::SIGKILL);
+    let found = output.recv_timeout(SHELL_TIMEOUT).ok().flatten();
+    // The shell itself exits right after printing; if it lingers past the deadline it (and
+    // whatever its profile left running in its group) is killed. Not reaped yet, so the
+    // group is still the shell's.
+    while child.try_wait().ok().flatten().is_none() {
+        if Instant::now() >= deadline {
+            let _ = sys::kill_group(child.id(), libc::SIGKILL);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
     let _ = child.wait();
-    let text = text.ok()?;
-    let start = text.find(MARK)? + MARK.len();
-    let end = start + text[start..].find(MARK)?;
-    Some(OsString::from(&text[start..end]))
+    found.map(OsString::from)
+}
+
+/// What the shell printed between the two marks. Reading stops at the line holding the
+/// second: a job the profile started in the background may keep the pipe open long after
+/// the shell is done, and waiting for the end of it would stall until the timeout.
+fn marked(reader: impl BufRead) -> Option<String> {
+    for line in reader.lines() {
+        let line = line.ok()?;
+        if let Some(start) = line.find(MARK).map(|at| at + MARK.len())
+            && let Some(len) = line[start..].find(MARK)
+        {
+            return Some(line[start..start + len].to_owned());
+        }
+    }
+    None
 }
 
 /// The `PATH` servers are looked up on and started with: the login shell's, then the app's,
@@ -101,16 +118,21 @@ pub fn find_program(program: &str, path: &OsStr) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-/// The program that runs `server` for a project at `root`: the project's own npm install
-/// first, then `PATH`, passing over an npm package older than the server needs.
+/// The program that runs `server`: the first on `PATH`, then (an npm server only) the
+/// install in `project`'s own `node_modules/.bin`, passing over an npm package older than the
+/// server needs.
+///
+/// `project` is the open folder the file is in, and `None` otherwise: a program inside a
+/// project is the project's code, so it is never run for a file opened on its own, and is
+/// only a fallback for one inside the folder the user opened.
 #[must_use]
-pub fn find_server(server: &Server, root: &Path, path: &OsStr) -> Option<PathBuf> {
-    let local = server
-        .npm
-        .map(|_| root.join("node_modules/.bin").join(server.command));
-    local
-        .into_iter()
-        .chain(std::env::split_paths(path).map(|dir| dir.join(server.command)))
+pub fn find_server(server: &Server, project: Option<&Path>, path: &OsStr) -> Option<PathBuf> {
+    let local = project
+        .filter(|_| server.npm.is_some())
+        .map(|root| root.join("node_modules/.bin").join(server.command));
+    std::env::split_paths(path)
+        .map(|dir| dir.join(server.command))
+        .chain(local)
         .filter(|candidate| is_executable(candidate))
         .find(|candidate| match server.npm {
             Some((package, minimum)) if minimum > 0 => {
@@ -161,41 +183,93 @@ mod tests {
         );
     }
 
-    #[test]
-    fn find_server_should_prefer_the_projects_own_new_enough_install() {
+    /// An npm install of `typescript` at `version` under `root`, linked from
+    /// `root/node_modules/.bin/tsc` as npm does.
+    fn install_typescript(root: &Path, version: &str) {
         use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!("kiled-npm-{}", std::process::id()));
+        let package = root.join("node_modules/typescript");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            format!(r#"{{"version": "{version}"}}"#),
+        )
+        .unwrap();
+        let tsc = package.join("bin/tsc");
+        std::fs::write(&tsc, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("../typescript/bin/tsc", root.join("node_modules/.bin/tsc")).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kiled-npm-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let install = |root: &Path, version: &str| {
-            let package = root.join("node_modules/typescript");
-            std::fs::create_dir_all(package.join("bin")).unwrap();
-            std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
-            std::fs::write(
-                package.join("package.json"),
-                format!(r#"{{"version": "{version}"}}"#),
-            )
-            .unwrap();
-            let tsc = package.join("bin/tsc");
-            std::fs::write(&tsc, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
-            symlink("../typescript/bin/tsc", root.join("node_modules/.bin/tsc")).unwrap();
-        };
-        let old = dir.join("old");
-        let new = dir.join("new");
-        install(&old, "5.9.3");
-        install(&new, "7.0.2");
-        let typescript = crate::language::SERVERS
+        dir
+    }
+
+    fn typescript() -> &'static Server {
+        crate::language::SERVERS
             .iter()
             .find(|server| server.name == "typescript")
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn find_server_should_pass_over_an_old_install() {
+        let dir = scratch("old");
+        let old = dir.join("old");
+        let new = dir.join("new");
+        install_typescript(&old, "5.9.3");
+        install_typescript(&new, "7.0.2");
         let global = new.join("node_modules/.bin");
         assert_eq!(
             (
-                find_server(typescript, &old, global.as_os_str()),
-                find_server(typescript, &old, OsStr::new("/bin")),
+                find_server(typescript(), Some(&old), global.as_os_str()),
+                find_server(typescript(), Some(&old), OsStr::new("/bin")),
             ),
             (Some(global.join("tsc")), None)
         );
+    }
+
+    #[test]
+    fn find_server_should_prefer_path() {
+        let dir = scratch("path");
+        let project = dir.join("project");
+        let global = dir.join("global");
+        install_typescript(&project, "7.0.1");
+        install_typescript(&global, "7.0.2");
+        let bin = global.join("node_modules/.bin");
+        assert_eq!(
+            (
+                find_server(typescript(), Some(&project), bin.as_os_str()),
+                find_server(typescript(), Some(&project), OsStr::new("/bin")),
+            ),
+            (
+                Some(bin.join("tsc")),
+                Some(project.join("node_modules/.bin/tsc"))
+            )
+        );
+    }
+
+    #[test]
+    fn find_server_should_ignore_local_without_folder() {
+        let dir = scratch("nofolder");
+        install_typescript(&dir, "7.0.2");
+        assert_eq!(find_server(typescript(), None, OsStr::new("/bin")), None);
+    }
+
+    #[test]
+    fn marked_should_stop_at_the_second_mark() {
+        /// What a background job holding the pipe open looks like: a read that never ends.
+        struct Endless;
+        impl std::io::Read for Endless {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("read past the marked line");
+            }
+        }
+        let printed = format!("motd\n\n{MARK}/a:/b{MARK}\n");
+        let reader = BufReader::new(std::io::Read::chain(printed.as_bytes(), Endless));
+        assert_eq!(marked(reader).as_deref(), Some("/a:/b"));
     }
 
     #[test]

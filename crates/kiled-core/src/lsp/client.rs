@@ -7,22 +7,28 @@
 //! then reaps it. A pid isn't reused until it is reaped, so the group signalled is always ours.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, VecDeque},
     ffi::OsStr,
     io::{self, BufRead, BufReader},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Child, ChildStderr, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, AtomicI64, Ordering},
         mpsc,
     },
+    task::{Context, Poll},
     thread,
     time::{Duration, Instant},
 };
 
-use futures::channel::{mpsc as async_mpsc, oneshot};
+use futures::{
+    FutureExt as _,
+    channel::{mpsc as async_mpsc, oneshot},
+};
 use serde_json::{Value, json};
 
 use super::{
@@ -37,6 +43,46 @@ const GRACE: Duration = Duration::from_secs(1);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 /// Lines of the server's stderr kept to explain an early exit.
 const STDERR_TAIL: usize = 12;
+/// What a request that can't be answered any more fails with.
+pub const STOPPED: &str = "the language server stopped; check the status bar for details";
+/// LSP's code for a request the server dropped because the document changed under it.
+pub const CONTENT_MODIFIED: i64 = -32801;
+/// LSP's code for a request the server dropped because it was cancelled.
+pub const REQUEST_CANCELLED: i64 = -32800;
+
+/// Why a request failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestError {
+    /// The server's error code; `None` when the failure is Kiled's side of it: the server
+    /// stopped, or didn't answer in time.
+    pub code: Option<i64>,
+    /// What went wrong, for the user.
+    pub message: String,
+}
+
+impl RequestError {
+    fn local(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    /// The server gave up on it because it no longer applies (the document changed, or it
+    /// was cancelled): nothing the user needs to hear about.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        matches!(self.code, Some(CONTENT_MODIFIED | REQUEST_CANCELLED))
+    }
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RequestError {}
 
 /// What a server sends besides answers.
 #[derive(Debug)]
@@ -49,21 +95,26 @@ pub enum Event {
         params: Value,
     },
     /// The server is gone and reaped. `status` is its exit code if it exited by itself;
-    /// `stderr` holds its last lines.
+    /// `stderr` holds its last lines; `broken` says what was wrong with its output, if that
+    /// is why it was stopped.
     Exited {
         /// Exit code.
         status: Option<i32>,
         /// The end of what it wrote to stderr.
         stderr: String,
+        /// A message Kiled couldn't read (a malformed header): the server was stopped for it.
+        broken: Option<String>,
     },
 }
 
-type Reply = Box<dyn FnOnce(Result<Value, String>) + Send>;
+type Reply = Box<dyn FnOnce(Result<Value, RequestError>) + Send>;
 
 struct Shared {
     /// Requests waiting for answers; `None` once the server's output closed, when no more
     /// will come.
     pending: Mutex<Option<HashMap<i64, Reply>>>,
+    /// Why reading the server's output failed, if it did.
+    broken: Mutex<Option<String>>,
     /// Set, under the lock, once the server is reaped: from then on its pid isn't ours.
     reaped: Mutex<bool>,
     pid: u32,
@@ -78,6 +129,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Client {
     outgoing: mpsc::Sender<String>,
     shared: Arc<Shared>,
+    /// Requests with a deadline, for the thread that fails them when it passes.
+    deadlines: mpsc::Sender<(Instant, i64)>,
     next_id: AtomicI64,
     stop: mpsc::Sender<()>,
     stopping: AtomicBool,
@@ -119,6 +172,7 @@ impl Client {
         let stderr = child.stderr.take().ok_or_else(missing)?;
         let shared = Arc::new(Shared {
             pending: Mutex::new(Some(HashMap::new())),
+            broken: Mutex::new(None),
             reaped: Mutex::new(false),
             pid: child.id(),
             root: root.to_owned(),
@@ -149,12 +203,23 @@ impl Client {
         let reader_out = outgoing.clone();
         let reader_events = events.clone();
         let reader_stop = stop.clone();
+        let reader_name = name.clone();
         thread::Builder::new()
             .name(format!("lsp-read {name}"))
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
-                while let Ok(Some(body)) = read_message(&mut reader) {
-                    dispatch(&body, &reader_shared, &reader_out, &reader_events);
+                loop {
+                    match read_message(&mut reader) {
+                        Ok(Some(body)) => {
+                            dispatch(&body, &reader_shared, &reader_out, &reader_events);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            log::warn!("{reader_name}: unreadable output: {err}");
+                            *lock(&reader_shared.broken) = Some(err.to_string());
+                            break;
+                        }
+                    }
                 }
                 // Whatever is still waiting will never be answered.
                 let waiting: Vec<Reply> = lock(&reader_shared.pending)
@@ -163,19 +228,19 @@ impl Client {
                     .flat_map(HashMap::into_values)
                     .collect();
                 for reply in waiting {
-                    reply(Err(
-                        "the language server stopped; check the status bar for details".to_owned(),
-                    ));
+                    reply(Err(RequestError::local(STOPPED)));
                 }
                 let _ = reader_stop.send(());
             })?;
 
         own(&name, child, Arc::clone(&shared), stop_rx, tail, events)?;
+        let deadlines = expire(&name, Arc::clone(&shared), outgoing.clone())?;
 
         Ok((
             Self {
                 outgoing,
                 shared,
+                deadlines,
                 next_id: AtomicI64::new(1),
                 stop,
                 stopping: AtomicBool::new(false),
@@ -203,17 +268,18 @@ impl Client {
         self.send(&message(None, method, params));
     }
 
-    fn call(&self, method: &str, params: Value, reply: Reply) {
+    /// Sends a request and returns its id, or `None` (with `reply` already told) when the
+    /// server has stopped.
+    fn call(&self, method: &str, params: Value, reply: Reply) -> Option<i64> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Some(pending) = lock(&self.shared.pending).as_mut() {
             pending.insert(id, reply);
         } else {
-            reply(Err(
-                "the language server stopped; check the status bar for details".to_owned(),
-            ));
-            return;
+            reply(Err(RequestError::local(STOPPED)));
+            return None;
         }
         self.send(&message(Some(id), method, params));
+        Some(id)
     }
 
     /// Sends a request; the future resolves to its result.
@@ -234,9 +300,37 @@ impl Client {
             }),
         );
         async move {
-            rx.await.unwrap_or_else(|_| {
-                Err("the language server stopped; check the status bar for details".to_owned())
-            })
+            rx.await
+                .unwrap_or_else(|_| Err(RequestError::local(STOPPED)))
+                .map_err(|err| err.message)
+        }
+    }
+
+    /// Sends a request that is given up on after `timeout`, or as soon as the future is
+    /// dropped: either way the server is told (`$/cancelRequest`) so it can stop working on
+    /// it, and it no longer waits for an answer here.
+    ///
+    /// # Errors
+    /// The future fails with the server's error (its code and message), if the server stops
+    /// first, or if `timeout` passes.
+    pub fn request_with(&self, method: &str, params: Value, timeout: Duration) -> Request {
+        let (tx, rx) = oneshot::channel();
+        let id = self.call(
+            method,
+            params,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        );
+        if let Some(id) = id {
+            let _ = self.deadlines.send((Instant::now() + timeout, id));
+        }
+        Request {
+            id,
+            answer: rx,
+            done: false,
+            shared: Arc::clone(&self.shared),
+            outgoing: self.outgoing.clone(),
         }
     }
 
@@ -290,6 +384,96 @@ impl Drop for Client {
     }
 }
 
+/// A request sent with [`Client::request_with`]: resolves to its answer, and cancels it when
+/// dropped first.
+#[must_use = "a request is cancelled when dropped"]
+pub struct Request {
+    /// `None` when it was never sent (the server had stopped).
+    id: Option<i64>,
+    answer: oneshot::Receiver<Result<Value, RequestError>>,
+    done: bool,
+    shared: Arc<Shared>,
+    outgoing: mpsc::Sender<String>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Future for Request {
+    type Output = Result<Value, RequestError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = std::task::ready!(self.answer.poll_unpin(cx));
+        self.done = true;
+        Poll::Ready(result.unwrap_or_else(|_| Err(RequestError::local(STOPPED))))
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        if let Some(id) = self.id {
+            cancel(id, &self.shared, &self.outgoing);
+        }
+    }
+}
+
+/// Stops waiting for request `id`, and tells the server if it hadn't answered yet.
+fn cancel(id: i64, shared: &Shared, outgoing: &mpsc::Sender<String>) -> Option<Reply> {
+    let reply = lock(&shared.pending).as_mut()?.remove(&id)?;
+    let _ = outgoing.send(message(None, "$/cancelRequest", json!({"id": id})).to_string());
+    Some(reply)
+}
+
+/// The thread that fails requests whose deadline passed, and cancels them with the server.
+/// It ends with the client.
+fn expire(
+    name: &str,
+    shared: Arc<Shared>,
+    outgoing: mpsc::Sender<String>,
+) -> io::Result<mpsc::Sender<(Instant, i64)>> {
+    let (deadlines, incoming) = mpsc::channel::<(Instant, i64)>();
+    thread::Builder::new()
+        .name(format!("lsp-timeout {name}"))
+        .spawn(move || {
+            let mut waiting: BinaryHeap<Reverse<(Instant, i64)>> = BinaryHeap::new();
+            loop {
+                let next = waiting.peek().map(|Reverse((at, _))| *at);
+                let received = match next {
+                    Some(at) => incoming.recv_timeout(at.saturating_duration_since(Instant::now())),
+                    None => incoming
+                        .recv()
+                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                };
+                match received {
+                    Ok(deadline) => waiting.push(Reverse(deadline)),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                let now = Instant::now();
+                while let Some(Reverse((at, id))) = waiting.peek().copied()
+                    && at <= now
+                {
+                    waiting.pop();
+                    // Already answered, or given up on, if it isn't waiting any more.
+                    if let Some(reply) = cancel(id, &shared, &outgoing) {
+                        reply(Err(RequestError::local(
+                            "the language server didn't answer in time",
+                        )));
+                    }
+                }
+            }
+        })?;
+    Ok(deadlines)
+}
+
 /// Logs what the server writes to stderr, and keeps its last lines to explain an exit.
 fn keep_stderr(
     name: &str,
@@ -341,7 +525,12 @@ fn own(
                 status
             };
             let stderr = lock(&tail).iter().cloned().collect::<Vec<_>>().join("\n");
-            let _ = events.unbounded_send(Event::Exited { status, stderr });
+            let broken = lock(&shared.broken).clone();
+            let _ = events.unbounded_send(Event::Exited {
+                status,
+                stderr,
+                broken,
+            });
         })
         .map(drop)
 }
@@ -405,11 +594,14 @@ fn dispatch(
                 .and_then(|id| lock(&shared.pending).as_mut()?.remove(&id));
             if let Some(reply) = reply {
                 let result = match message.get("error") {
-                    Some(error) => Err(error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("the language server returned an error without a message")
-                        .to_owned()),
+                    Some(error) => Err(RequestError {
+                        code: error.get("code").and_then(Value::as_i64),
+                        message: error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("the language server returned an error without a message")
+                            .to_owned(),
+                    }),
                     None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                 };
                 reply(result);
@@ -431,8 +623,15 @@ fn answer(method: &str, params: Option<&Value>, root: &Path) -> Result<Value, St
             Ok(Value::Array(vec![Value::Null; items]))
         }
         "workspace/workspaceFolders" => Ok(protocol::workspace_folders(root)),
-        "client/registerCapability"
-        | "client/unregisterCapability"
+        // Said yes to so the server carries on, but nothing registered this way is used:
+        // logged, for whoever wonders why a feature it offers this way doesn't work.
+        "client/registerCapability" => {
+            for method in params.map(protocol::registered_methods).unwrap_or_default() {
+                log::info!("a language server registered {method}, which Kiled doesn't use");
+            }
+            Ok(Value::Null)
+        }
+        "client/unregisterCapability"
         | "window/workDoneProgress/create"
         | "window/showMessageRequest"
         | "workspace/diagnostic/refresh" => Ok(Value::Null),
@@ -462,6 +661,9 @@ while IFS= read -r line; do
         *'"initialize"'*) reply '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'
                           reply '{"jsonrpc":"2.0","method":"hello","params":{}}' ;;
         *'"shutdown"'*) reply '{"jsonrpc":"2.0","id":2,"result":null}' ;;
+        *'"$/cancelRequest"'*) echo "$body" >> "$1.cancelled" ;;
+        *'"textDocument/formatting"'*) id=${body#*'"id":'}; id=${id%%[,\}]*}
+          reply '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32801,"message":"modified"}}' ;;
         *'"exit"'*) exit 0 ;;
       esac ;;
   esac
@@ -571,6 +773,94 @@ done
     }
 
     #[test]
+    fn a_request_that_times_out_should_be_cancelled_and_not_wait() {
+        let dir = scratch("timeout");
+        let (client, _events, grandchild) = start_fake(&dir);
+        let asked = Instant::now();
+        let result = block_on(client.request_with(
+            "textDocument/hover",
+            json!({}),
+            Duration::from_millis(100),
+        ));
+        let waited = asked.elapsed();
+        let pending = lock(&client.shared.pending).as_ref().map(HashMap::len);
+        client.shutdown();
+        thread::sleep(Duration::from_millis(300));
+        let cancelled = std::fs::read_to_string(grandchild.with_extension("pid.cancelled"));
+        assert_eq!(
+            (
+                result.map_err(|err| err.code),
+                waited < Duration::from_secs(5),
+                pending,
+                cancelled.is_ok_and(|text| text.contains(r#""id":1"#)),
+            ),
+            (Err(None), true, Some(0), true)
+        );
+    }
+
+    #[test]
+    fn a_dropped_request_should_be_cancelled() {
+        let dir = scratch("dropped");
+        let (client, _events, grandchild) = start_fake(&dir);
+        drop(client.request_with("textDocument/hover", json!({}), Duration::from_secs(60)));
+        let pending = lock(&client.shared.pending).as_ref().map(HashMap::len);
+        // Answered after the cancel was written, so the server has read it by then.
+        let _ = block_on(client.request("textDocument/formatting", json!({})));
+        client.shutdown();
+        let cancelled = std::fs::read_to_string(grandchild.with_extension("pid.cancelled"));
+        assert_eq!(
+            (
+                pending,
+                cancelled.is_ok_and(|text| text.contains("cancelRequest"))
+            ),
+            (Some(0), true)
+        );
+    }
+
+    #[test]
+    fn errors_should_carry_the_servers_code() {
+        let dir = scratch("codes");
+        let (client, _events, _) = start_fake(&dir);
+        let with = block_on(client.request_with(
+            "textDocument/formatting",
+            json!({}),
+            Duration::from_secs(10),
+        ));
+        let plain = block_on(client.request("textDocument/formatting", json!({})));
+        client.shutdown();
+        assert_eq!(
+            (with.as_ref().map_err(RequestError::is_stale), plain),
+            (Err(true), Err("modified".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_malformed_header_should_say_so_when_the_server_is_stopped() {
+        let dir = scratch("header");
+        let (_client, mut events) = Client::start(
+            Path::new("/bin/sh"),
+            &["-c", "printf 'Content-Length: many\r\n\r\n'; sleep 30"],
+            &dir,
+            &OsString::from("/bin:/usr/bin"),
+        )
+        .unwrap();
+        let broken = block_on(async {
+            while let Some(event) = events.next().await {
+                if let Event::Exited { broken, .. } = event {
+                    return broken;
+                }
+            }
+            None
+        });
+        assert!(
+            broken
+                .as_deref()
+                .is_some_and(|why| why.contains("invalid digit")),
+            "{broken:?}"
+        );
+    }
+
+    #[test]
     fn a_server_that_dies_should_fail_what_is_waiting() {
         let dir = scratch("dies");
         let (client, _events) = Client::start(
@@ -581,9 +871,6 @@ done
         )
         .unwrap();
         let result = block_on(client.request("initialize", json!({})));
-        assert_eq!(
-            result,
-            Err("the language server stopped; check the status bar for details".to_owned())
-        );
+        assert_eq!(result, Err(STOPPED.to_owned()));
     }
 }

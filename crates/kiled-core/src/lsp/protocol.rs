@@ -16,6 +16,18 @@ use crate::{
     text::Indent,
 };
 
+/// How a server wants to hear about changes (`TextDocumentSyncKind`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextSync {
+    /// Not at all (kind 0, and what a server that doesn't say means): no `didChange`.
+    #[default]
+    None,
+    /// The whole text each time (kind 1).
+    Full,
+    /// Just the edits (kind 2).
+    Incremental,
+}
+
 /// What a server said it can do, as far as Kiled uses it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[expect(
@@ -23,8 +35,10 @@ use crate::{
     reason = "each is a capability a server has or hasn't"
 )]
 pub struct Capabilities {
-    /// It wants the whole text on every change instead of the edits.
-    pub full_sync: bool,
+    /// How it wants changes sent.
+    pub sync: TextSync,
+    /// It wants the text with `didSave` (`save.includeText`).
+    pub save_text: bool,
     /// Chars that open completion by themselves (`.`, `::`'s second `:`).
     pub completion_triggers: Vec<String>,
     /// It completes at all.
@@ -41,13 +55,35 @@ pub struct Capabilities {
     pub pull_diagnostics: bool,
 }
 
-/// `file://` URI of `path`.
+/// `file://` URI of `path`. What RFC 3986 allows in a path is left as it is (sub-delimiters
+/// such as `+`, `(` and `@` included), as servers' own URIs have it: one that names a file
+/// differently from the server is a different document to it.
 #[must_use]
 pub fn uri_of(path: &Path) -> String {
     let mut uri = String::from("file://");
     for byte in path.to_string_lossy().bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'/'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'!'
+            | b'$'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b':'
+            | b'@' => {
                 uri.push(char::from(byte));
             }
             _ => {
@@ -74,6 +110,12 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
         }
     }
     Some(PathBuf::from(String::from_utf8(bytes).ok()?))
+}
+
+/// Whether two URIs name the same file, however each is encoded.
+#[must_use]
+pub fn same_file(a: &str, b: &str) -> bool {
+    a == b || path_of(a).is_some_and(|path| path_of(b).as_ref() == Some(&path))
 }
 
 /// The one workspace folder Kiled opens.
@@ -112,7 +154,7 @@ pub fn initialize(root: &Path, options: Value) -> Value {
                 "hover": {"contentFormat": ["markdown", "plaintext"]},
                 "definition": {"linkSupport": true},
                 "formatting": {"dynamicRegistration": false},
-                "publishDiagnostics": {"relatedInformation": false},
+                "publishDiagnostics": {"relatedInformation": false, "versionSupport": true},
                 "diagnostic": {"dynamicRegistration": false, "relatedDocumentSupport": false},
             },
         },
@@ -125,13 +167,19 @@ pub fn initialize(root: &Path, options: Value) -> Value {
 #[must_use]
 pub fn capabilities(result: &Value) -> Capabilities {
     let caps = &result["capabilities"];
-    let sync = match &caps["textDocumentSync"] {
+    let sync = &caps["textDocumentSync"];
+    let kind = match sync {
         Value::Number(kind) => kind.as_u64(),
         sync => sync["change"].as_u64(),
     };
     let provided = |value: &Value| !value.is_null() && *value != Value::Bool(false);
     Capabilities {
-        full_sync: sync == Some(1),
+        sync: match kind {
+            Some(1) => TextSync::Full,
+            Some(2) => TextSync::Incremental,
+            _ => TextSync::None,
+        },
+        save_text: sync["save"]["includeText"].as_bool().unwrap_or(false),
         completion_triggers: caps["completionProvider"]["triggerCharacters"]
             .as_array()
             .map(|chars| {
@@ -151,6 +199,29 @@ pub fn capabilities(result: &Value) -> Capabilities {
         formatting: provided(&caps["documentFormattingProvider"]),
         pull_diagnostics: provided(&caps["diagnosticProvider"]),
     }
+}
+
+/// The position encoding a server chose, when it isn't the UTF-16 Kiled offered (a server
+/// that ignores the offer): its positions will be off on lines with non-ASCII text.
+#[must_use]
+pub fn unsupported_encoding(result: &Value) -> Option<&str> {
+    result["capabilities"]["positionEncoding"]
+        .as_str()
+        .filter(|encoding| *encoding != "utf-16")
+}
+
+/// The methods a `client/registerCapability` request asks to register. Kiled registers
+/// nothing dynamically (it says so in `initialize`), so these are only logged.
+#[must_use]
+pub fn registered_methods(params: &Value) -> Vec<&str> {
+    params["registrations"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item["method"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A position as JSON.
@@ -198,6 +269,16 @@ pub fn did_change(uri: &str, version: i64, changes: &[LspChange], full: Option<&
             .collect(),
     };
     json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": content})
+}
+
+/// `textDocument/didSave`'s params, with the text for a server that wants it.
+#[must_use]
+pub fn did_save(uri: &str, text: Option<&str>) -> Value {
+    let mut params = document(uri);
+    if let Some(text) = text {
+        params["text"] = text.into();
+    }
+    params
 }
 
 /// Params naming just the document: `didSave`, `didClose`, `formatting` minus options.
@@ -298,7 +379,14 @@ pub struct TextEdit {
 }
 
 fn read_edit(value: &Value) -> Option<TextEdit> {
-    let (start, end) = read_range(&value["range"])?;
+    // An `InsertReplaceEdit` has two ranges instead of one: inserting leaves the rest of the
+    // word after the cursor as it is.
+    let range = if value["range"].is_object() {
+        &value["range"]
+    } else {
+        &value["insert"]
+    };
+    let (start, end) = read_range(range)?;
     Some(TextEdit {
         start,
         end,
@@ -354,12 +442,24 @@ pub fn completion(result: &Value) -> (Vec<CompletionItem>, bool) {
         .iter()
         .filter_map(|item| {
             let label = item["label"].as_str()?.to_owned();
-            let edit = read_edit(&item["textEdit"]);
+            // A snippet (format 2) though none were asked for: inserted as its plain text.
+            let snippet = item["insertTextFormat"].as_u64() == Some(2);
+            let plain = |text: &str| {
+                if snippet {
+                    plain_snippet(text)
+                } else {
+                    text.to_owned()
+                }
+            };
+            let edit = read_edit(&item["textEdit"]).map(|edit| TextEdit {
+                text: plain(&edit.text),
+                ..edit
+            });
             let insert_text = edit.as_ref().map_or_else(
                 || {
                     item["insertText"]
                         .as_str()
-                        .map_or_else(|| label.clone(), str::to_owned)
+                        .map_or_else(|| label.clone(), plain)
                 },
                 |edit| edit.text.clone(),
             );
@@ -381,6 +481,84 @@ pub fn completion(result: &Value) -> (Vec<CompletionItem>, bool) {
         })
         .collect();
     (items, incomplete)
+}
+
+/// A snippet's text without its syntax: tab stops (`$1`, `${2}`) dropped, placeholders
+/// (`${1:name}`) and choices (`${1|a,b|}`, the first) kept as their text, variables dropped
+/// or their default kept, and `\$`, `\}`, `\\` unescaped.
+#[must_use]
+pub fn plain_snippet(snippet: &str) -> String {
+    let chars: Vec<char> = snippet.chars().collect();
+    let mut out = String::with_capacity(snippet.len());
+    // Placeholders open around here, whose `}` ends them rather than being text.
+    let mut open = 0usize;
+    let mut i = 0;
+    let name_len = |from: usize| {
+        chars[from..]
+            .iter()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || **ch == '_')
+            .count()
+    };
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if chars
+                .get(i + 1)
+                .is_some_and(|next| matches!(next, '$' | '}' | '\\' | ',' | '|')) =>
+            {
+                out.push(chars[i + 1]);
+                i += 2;
+            }
+            '$' if chars
+                .get(i + 1)
+                .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_') =>
+            {
+                i += 1 + name_len(i + 1);
+            }
+            '$' if chars.get(i + 1) == Some(&'{') && name_len(i + 2) > 0 => {
+                i += 2 + name_len(i + 2);
+                match chars.get(i) {
+                    Some(':') => {
+                        open += 1;
+                        i += 1;
+                    }
+                    Some('|') => {
+                        // The first choice, then past the closing `|}`.
+                        i += 1;
+                        while let Some(&ch) = chars.get(i) {
+                            if ch == ',' || ch == '|' {
+                                break;
+                            }
+                            if ch == '\\' && i + 1 < chars.len() {
+                                i += 1;
+                            }
+                            out.push(chars[i]);
+                            i += 1;
+                        }
+                        while i < chars.len() && chars[i] != '}' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    // `}` ends a bare tab stop; a transform (`/…/…/`) is dropped whole.
+                    _ => {
+                        while i < chars.len() && chars[i] != '}' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            '}' if open > 0 => {
+                open -= 1;
+                i += 1;
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// A hover's contents as plain text: code fences dropped, rules turned into blank lines,
@@ -498,7 +676,8 @@ mod tests {
         assert_eq!(
             caps,
             Capabilities {
-                full_sync: true,
+                sync: TextSync::Full,
+                save_text: false,
                 completion_triggers: vec![".".into(), ":".into()],
                 completion: true,
                 completion_resolve: true,
@@ -507,6 +686,130 @@ mod tests {
                 formatting: false,
                 pull_diagnostics: false,
             }
+        );
+    }
+
+    #[test]
+    fn uris_should_leave_sub_delimiters_as_they_are() {
+        let path = Path::new("/a+b/c(1)@d,e.rs");
+        assert_eq!(
+            (
+                uri_of(path).as_str(),
+                same_file("file:///a%2Bb/x.rs", "file:///a+b/x.rs")
+            ),
+            ("file:///a+b/c(1)@d,e.rs", true)
+        );
+    }
+
+    #[test]
+    fn sync_kind_zero_or_none_given_should_send_no_changes() {
+        let kind =
+            |sync: Value| capabilities(&json!({"capabilities": {"textDocumentSync": sync}})).sync;
+        assert_eq!(
+            (
+                kind(json!(0)),
+                kind(Value::Null),
+                kind(json!({"openClose": true})),
+                kind(json!(2)),
+                kind(json!({"change": 1})),
+            ),
+            (
+                TextSync::None,
+                TextSync::None,
+                TextSync::None,
+                TextSync::Incremental,
+                TextSync::Full
+            )
+        );
+    }
+
+    #[test]
+    fn did_save_should_carry_the_text_when_the_server_asks() {
+        let caps = capabilities(&json!({"capabilities": {
+            "textDocumentSync": {"change": 2, "save": {"includeText": true}},
+        }}));
+        assert_eq!(
+            (
+                caps.save_text,
+                did_save("file:///a.rs", Some("x")),
+                did_save("file:///a.rs", None)
+            ),
+            (
+                true,
+                json!({"textDocument": {"uri": "file:///a.rs"}, "text": "x"}),
+                json!({"textDocument": {"uri": "file:///a.rs"}})
+            )
+        );
+    }
+
+    #[test]
+    fn initialize_should_advertise_diagnostic_versions() {
+        let params = initialize(Path::new("/p"), Value::Null);
+        assert_eq!(
+            params["capabilities"]["textDocument"]["publishDiagnostics"]["versionSupport"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn snippets_should_be_inserted_as_plain_text() {
+        assert_eq!(
+            [
+                plain_snippet("push(${1:value})$0"),
+                plain_snippet("fn ${1:name}(${2:a: ${3:u8}}) {\n\t$0\n}"),
+                plain_snippet("${1|one,two|} \\$5 costs \\} ${TM_SELECTED_TEXT:sel} $x"),
+                plain_snippet("a$ b ${} \\n"),
+            ],
+            [
+                "push(value)".to_owned(),
+                "fn name(a: u8) {\n\t\n}".to_owned(),
+                "one $5 costs } sel ".to_owned(),
+                "a$ b ${} \\n".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn completion_should_strip_snippets_and_insert_at_the_insert_range() {
+        let range = |from: u32, to: u32| json!({"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}});
+        let (items, _) = completion(&json!([
+            {"label": "push", "insertText": "push(${1:x})", "insertTextFormat": 2},
+            {"label": "len", "insertTextFormat": 2, "textEdit": {
+                "insert": range(2, 4), "replace": range(2, 6), "newText": "len()$0"}},
+            {"label": "a$1", "insertText": "a$1"},
+        ]));
+        assert_eq!(
+            (
+                items[0].insert_text.as_str(),
+                items[1].insert_text.as_str(),
+                items[1]
+                    .edit
+                    .as_ref()
+                    .map(|edit| (edit.start.character, edit.end.character)),
+                items[2].insert_text.as_str(),
+            ),
+            ("push(x)", "len()", Some((2, 4)), "a$1")
+        );
+    }
+
+    #[test]
+    fn other_position_encodings_and_registrations_should_be_noticed() {
+        assert_eq!(
+            (
+                unsupported_encoding(&json!({"capabilities": {"positionEncoding": "utf-8"}})),
+                unsupported_encoding(&json!({"capabilities": {"positionEncoding": "utf-16"}})),
+                unsupported_encoding(&json!({"capabilities": {}})),
+                registered_methods(&json!({"registrations": [
+                    {"id": "1", "method": "workspace/didChangeWatchedFiles"},
+                    {"id": "2", "method": "textDocument/formatting"},
+                ]})),
+            ),
+            (
+                Some("utf-8"),
+                None,
+                None,
+                vec!["workspace/didChangeWatchedFiles", "textDocument/formatting"]
+            )
         );
     }
 

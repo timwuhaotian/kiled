@@ -1,5 +1,6 @@
 //! The window's language servers: one per server and project root, started when the first
-//! file in its language opens, and ended when the window closes (DESIGN.md §6).
+//! file in its language opens, and ended when the window closes (DESIGN.md §6). One that
+//! crashed or wasn't found is tried again when a file of its own opens, or when asked.
 //!
 //! Editors call in with what a message needs; this never reads an editor while the editor
 //! is calling it, only from its own tasks (a server finishing `initialize`, an event).
@@ -21,14 +22,19 @@ use gpui::{AppContext as _, Context, EventEmitter, SharedString, Task, WeakEntit
 use kiled_core::{
     document::LspChange,
     language::{self, Language},
-    lsp::{Client, Event, find_program, find_server, login_path, protocol, server_path},
+    lsp::{
+        Client, Event, Request, find_program, find_server, login_path,
+        protocol::{self, TextSync},
+        server_path,
+    },
 };
 use ropey::Rope;
 use serde_json::{Value, json};
 
 use crate::{editor::Editor, settings::Settings};
 
-/// A server's index in the window's list.
+/// A server, as the window knows it. It stays the same across restarts, and isn't reused
+/// once the server is gone from the list, so one an editor kept from before names nothing.
 pub type ServerId = usize;
 
 /// How long a server has to answer `initialize` before it is given up on.
@@ -49,8 +55,6 @@ pub enum State {
     /// Started; `initialize` not yet answered.
     Starting,
     Running,
-    /// Shut down with the folder it served.
-    Stopped,
     /// Not installed; says how to install it.
     Missing(SharedString),
     /// Failed to start, or exited; says why.
@@ -58,11 +62,18 @@ pub enum State {
 }
 
 struct Server {
+    id: ServerId,
+    /// Counts its starts: what an earlier start's tasks report is about a process that is
+    /// gone, and is dropped.
+    generation: u64,
     /// The servers that can serve these documents, the preferred first.
     candidates: Vec<&'static language::Server>,
     /// The one that does: the first installed, once looked for.
     spec: &'static language::Server,
     root: PathBuf,
+    /// The root, when it is the folder the user opened: only then may the project's own
+    /// install of the server be run.
+    project: Option<PathBuf>,
     state: State,
     client: Option<Arc<Client>>,
     caps: protocol::Capabilities,
@@ -79,6 +90,15 @@ pub struct Lsp {
     path: Option<OsString>,
     looking_up_path: Option<Task<()>>,
     servers: Vec<Server>,
+    /// The id the next server gets.
+    next_id: ServerId,
+}
+
+impl Server {
+    /// Crashed, or not found: worth another try.
+    fn is_dead(&self) -> bool {
+        matches!(self.state, State::Missing(_) | State::Failed(_))
+    }
 }
 
 impl EventEmitter<LspEvent> for Lsp {}
@@ -113,7 +133,13 @@ impl Lsp {
             path: None,
             looking_up_path: None,
             servers: Vec::new(),
+            next_id: 0,
         }
+    }
+
+    /// Where server `id` is in the list.
+    fn index(&self, id: ServerId) -> Option<usize> {
+        self.servers.iter().position(|server| server.id == id)
     }
 
     /// Asks the login shell for `PATH` once, then starts the servers waiting for it.
@@ -127,9 +153,9 @@ impl Lsp {
             let _ = this.update(cx, |this, cx| {
                 this.path = Some(path);
                 this.looking_up_path = None;
-                for id in 0..this.servers.len() {
-                    if this.servers[id].state == State::Waiting {
-                        this.start(id, cx);
+                for index in 0..this.servers.len() {
+                    if this.servers[index].state == State::Waiting {
+                        this.start(index, cx);
                     }
                 }
             });
@@ -156,35 +182,49 @@ impl Lsp {
             .collect();
         let spec = *candidates.first()?;
         let root = root_for(path, folder, spec.root_markers);
+        // `root_for` picks the open folder whenever it holds the file.
+        let project = folder.filter(|folder| *folder == root).map(Path::to_owned);
         let uri = protocol::uri_of(path);
-        let existing = self
-            .servers
-            .iter()
-            .position(|server| server.candidates[0].name == spec.name && server.root == root);
-        let id = match existing {
-            Some(id) if !matches!(self.servers[id].state, State::Stopped) => id,
-            _ => {
-                self.servers.push(Server {
-                    candidates,
-                    spec,
-                    root,
-                    state: State::Waiting,
-                    client: None,
-                    caps: protocol::Capabilities::default(),
-                    docs: Vec::new(),
-                    progress: BTreeMap::new(),
-                    events_task: None,
-                });
-                let id = self.servers.len() - 1;
-                if self.path.is_some() {
-                    self.start(id, cx);
-                } else {
-                    self.look_up_path(cx);
-                }
-                id
+        let same = |server: &Server| server.candidates[0].name == spec.name && server.root == root;
+        let index = if let Some(index) = self.servers.iter().position(same) {
+            let server = &mut self.servers[index];
+            server.candidates = candidates;
+            server.project = project;
+            // One that crashed or wasn't found is tried again, in place: its documents (this
+            // one too) are opened in it once it is up.
+            if server.is_dead() {
+                server.docs.push((editor, uri));
+                self.revive(index, cx);
+                cx.notify();
+                return Some(self.servers[index].id);
             }
+            index
+        } else {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.servers.push(Server {
+                id,
+                generation: 0,
+                candidates,
+                spec,
+                root,
+                project,
+                state: State::Waiting,
+                client: None,
+                caps: protocol::Capabilities::default(),
+                docs: Vec::new(),
+                progress: BTreeMap::new(),
+                events_task: None,
+            });
+            let index = self.servers.len() - 1;
+            if self.path.is_some() {
+                self.start(index, cx);
+            } else {
+                self.look_up_path(cx);
+            }
+            index
         };
-        let server = &mut self.servers[id];
+        let server = &mut self.servers[index];
         if server.state == State::Running
             && let Some(client) = &server.client
         {
@@ -195,12 +235,57 @@ impl Lsp {
         }
         server.docs.push((editor, uri));
         cx.notify();
-        Some(id)
+        Some(server.id)
+    }
+
+    /// Starts server `index` again, keeping its documents: a running one is shut down
+    /// first. Waits for `PATH` if it isn't known yet.
+    fn revive(&mut self, index: usize, cx: &mut Context<Self>) {
+        let server = &mut self.servers[index];
+        if let Some(client) = server.client.take() {
+            client.shutdown();
+        }
+        // What the old process still sends is about a server that is gone.
+        server.events_task = None;
+        server.caps = protocol::Capabilities::default();
+        server.progress.clear();
+        server.state = State::Waiting;
+        if self.path.is_some() {
+            self.start(index, cx);
+        } else {
+            self.look_up_path(cx);
+        }
+    }
+
+    /// Restarts the servers named `name` (as `[servers]` and the status bar name them), or
+    /// every server: for one that is stuck, or was just installed or configured.
+    #[allow(dead_code, reason = "for the editor and workspace to call")]
+    pub fn restart(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        for index in 0..self.servers.len() {
+            let server = &self.servers[index];
+            if name.is_none_or(|name| server.spec.name == name || server.candidates[0].name == name)
+            {
+                self.revive(index, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Tries again every server that crashed or wasn't found (for a window coming back to
+    /// the front: the user may have installed one meanwhile).
+    #[allow(dead_code, reason = "for the editor and workspace to call")]
+    pub fn retry_dead(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.servers.len() {
+            if self.servers[index].is_dead() {
+                self.revive(index, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// The document is closed.
     pub fn detach(&mut self, id: ServerId, editor: &WeakEntity<Editor>, uri: &str) {
-        let Some(server) = self.servers.get_mut(id) else {
+        let Some(server) = self.servers.iter_mut().find(|server| server.id == id) else {
             return;
         };
         server.docs.retain(|(open, _)| open != editor);
@@ -213,8 +298,8 @@ impl Lsp {
 
     fn running(&self, id: ServerId) -> Option<&Server> {
         self.servers
-            .get(id)
-            .filter(|server| server.state == State::Running)
+            .iter()
+            .find(|server| server.id == id && server.state == State::Running)
     }
 
     /// The document changed; `rope` is its text now, for a server that wants it whole.
@@ -232,16 +317,39 @@ impl Lsp {
         let Some(client) = &server.client else {
             return;
         };
-        let full = server.caps.full_sync.then(|| rope.to_string());
+        let full = match server.caps.sync {
+            // It reads the files itself, if it cares at all.
+            TextSync::None => return,
+            TextSync::Full => Some(rope.to_string()),
+            TextSync::Incremental => None,
+        };
         client.notify(
             "textDocument/didChange",
             protocol::did_change(uri, version, changes, full.as_deref()),
         );
     }
 
+    /// The document was saved. A server that wants the saved text gets none from this: see
+    /// [`Self::did_save_text`].
     pub fn did_save(&self, id: ServerId, uri: &str) {
         if let Some(client) = self.running(id).and_then(|server| server.client.as_ref()) {
-            client.notify("textDocument/didSave", protocol::document(uri));
+            client.notify("textDocument/didSave", protocol::did_save(uri, None));
+        }
+    }
+
+    /// The document was saved as `rope`, which goes along for a server that asked for it
+    /// (`includeText`).
+    #[allow(dead_code, reason = "for the editor and workspace to call")]
+    pub fn did_save_text(&self, id: ServerId, uri: &str, rope: &Rope) {
+        let Some(server) = self.running(id) else {
+            return;
+        };
+        if let Some(client) = &server.client {
+            let text = server.caps.save_text.then(|| rope.to_string());
+            client.notify(
+                "textDocument/didSave",
+                protocol::did_save(uri, text.as_deref()),
+            );
         }
     }
 
@@ -256,6 +364,20 @@ impl Lsp {
         Some(client.request(method, params))
     }
 
+    /// Sends a request to a running server that is given up on after `timeout`, or when the
+    /// returned future is dropped, the server told either way.
+    #[allow(dead_code, reason = "for the editor and workspace to call")]
+    pub fn request_with(
+        &self,
+        id: ServerId,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Option<Request> {
+        let client = self.running(id)?.client.as_ref()?;
+        Some(client.request_with(method, params, timeout))
+    }
+
     /// What a running server can do.
     pub fn capabilities(&self, id: ServerId) -> Option<&protocol::Capabilities> {
         self.running(id).map(|server| &server.caps)
@@ -264,7 +386,7 @@ impl Lsp {
     /// What the status bar says about a server, and whether it is a failure: one that isn't
     /// installed is a hint, not a failure.
     pub fn status(&self, id: ServerId) -> Option<(SharedString, bool)> {
-        let server = self.servers.get(id)?;
+        let server = self.servers.iter().find(|server| server.id == id)?;
         let name = server.spec.name;
         Some(match &server.state {
             State::Waiting | State::Starting => (format!("{name}: starting…").into(), false),
@@ -272,20 +394,18 @@ impl Lsp {
                 Some(progress) => (format!("{name}: {progress}").into(), false),
                 None => (name.into(), false),
             },
-            State::Stopped => (format!("{name}: stopped").into(), false),
             State::Missing(how) => (format!("{name}: {how}").into(), false),
             State::Failed(why) => (format!("{name}: {why}").into(), true),
         })
     }
 
-    /// Ends every server politely, for a folder that closes.
+    /// Ends every server politely, for a folder that closes, and forgets them: the next
+    /// folder's files start their own.
     pub fn stop_all(&mut self, cx: &mut Context<Self>) {
-        for server in &mut self.servers {
-            if let Some(client) = server.client.take() {
+        for server in self.servers.drain(..) {
+            if let Some(client) = &server.client {
                 client.shutdown();
             }
-            server.state = State::Stopped;
-            server.docs.clear();
         }
         cx.notify();
     }
@@ -301,14 +421,16 @@ impl Lsp {
         }
     }
 
-    fn start(&mut self, id: ServerId, cx: &mut Context<Self>) {
+    fn start(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
             return;
         };
         let settings = cx.global::<Settings>();
-        let server = &mut self.servers[id];
-        // The first candidate installed: a `[servers]` command as written, else the
-        // project's npm install or `PATH`.
+        let server = &mut self.servers[index];
+        server.generation += 1;
+        let (id, generation) = (server.id, server.generation);
+        // The first candidate installed: a `[servers]` command as written, else `PATH`,
+        // else the open folder's own npm install.
         let found = server.candidates.iter().find_map(|spec| {
             let (program, args) = match settings.servers.get(spec.name) {
                 Some(command) => (
@@ -316,7 +438,7 @@ impl Lsp {
                     command.iter().skip(1).cloned().collect(),
                 ),
                 None => (
-                    find_server(spec, &server.root, &path)?,
+                    find_server(spec, server.project.as_deref(), &path)?,
                     spec.args
                         .iter()
                         .map(|arg| (*arg).to_owned())
@@ -349,7 +471,7 @@ impl Lsp {
         server.events_task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 if this
-                    .update(cx, |this, cx| this.on_event(id, event, cx))
+                    .update(cx, |this, cx| this.on_event(id, generation, event, cx))
                     .is_err()
                 {
                     break;
@@ -368,19 +490,42 @@ impl Lsp {
                     Err(format!("didn't answer in {} s", INITIALIZE_WAIT.as_secs()))
                 }
             };
-            let _ = this.update(cx, |this, cx| this.initialized(id, result, cx));
+            let _ = this.update(cx, |this, cx| this.initialized(id, generation, result, cx));
         })
         .detach();
         cx.notify();
     }
 
-    fn initialized(&mut self, id: ServerId, result: Result<Value, String>, cx: &mut Context<Self>) {
-        let server = &mut self.servers[id];
+    /// Where server `id` is in the list, if its start number `generation` is still the one
+    /// running.
+    fn current(&mut self, id: ServerId, generation: u64) -> Option<usize> {
+        self.index(id)
+            .filter(|index| self.servers[*index].generation == generation)
+    }
+
+    fn initialized(
+        &mut self,
+        id: ServerId,
+        generation: u64,
+        result: Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.current(id, generation) else {
+            return;
+        };
+        let server = &mut self.servers[index];
         let Some(client) = server.client.clone() else {
             return;
         };
         match result {
             Ok(value) => {
+                if let Some(encoding) = protocol::unsupported_encoding(&value) {
+                    log::warn!(
+                        "{} uses {encoding} positions, not the UTF-16 Kiled asked for: \
+                         places on lines with non-ASCII text will be off",
+                        server.spec.name
+                    );
+                }
                 server.caps = protocol::capabilities(&value);
                 client.notify("initialized", json!({}));
                 server.state = State::Running;
@@ -405,14 +550,14 @@ impl Lsp {
                 }
             }
         }
-        self.pull_all(id, cx);
+        self.pull_all(index, cx);
         cx.notify();
     }
 
     /// Has every document a server serves ask it for problems, once this update is over:
     /// asking reads the server list, which is in use until then.
-    fn pull_all(&self, id: ServerId, cx: &mut Context<Self>) {
-        let editors: Vec<WeakEntity<Editor>> = self.servers[id]
+    fn pull_all(&self, index: usize, cx: &mut Context<Self>) {
+        let editors: Vec<WeakEntity<Editor>> = self.servers[index]
             .docs
             .iter()
             .map(|(editor, _)| editor.clone())
@@ -425,8 +570,11 @@ impl Lsp {
         .detach();
     }
 
-    fn on_event(&mut self, id: ServerId, event: Event, cx: &mut Context<Self>) {
-        let server = &mut self.servers[id];
+    fn on_event(&mut self, id: ServerId, generation: u64, event: Event, cx: &mut Context<Self>) {
+        let Some(index) = self.current(id, generation) else {
+            return;
+        };
+        let server = &mut self.servers[index];
         match event {
             Event::Notification { method, params } => match method.as_str() {
                 "textDocument/publishDiagnostics" => {
@@ -434,8 +582,10 @@ impl Lsp {
                         return;
                     };
                     let version = params["version"].as_i64();
+                    // Matched by the file named, not the spelling: a server may encode a
+                    // path's `+` or `@` where Kiled didn't, or the other way round.
                     for (editor, open) in &server.docs {
-                        if *open == uri {
+                        if protocol::same_file(open, &uri) {
                             let list = list.clone();
                             let _ = editor.update(cx, |editor, cx| {
                                 editor.set_diagnostics(list, version, cx);
@@ -473,30 +623,35 @@ impl Lsp {
                         ));
                     }
                 }
-                "workspace/diagnostic/refresh" => self.pull_all(id, cx),
+                "workspace/diagnostic/refresh" => self.pull_all(index, cx),
                 "window/logMessage" => {
                     log::debug!("{}: {}", server.spec.name, params["message"]);
                 }
                 _ => {}
             },
-            Event::Exited { status, stderr } => {
+            Event::Exited {
+                status,
+                stderr,
+                broken,
+            } => {
                 server.client = None;
                 server.progress.clear();
                 // A server stopped on purpose keeps the reason it was.
                 if matches!(server.state, State::Starting | State::Running) {
                     let last = stderr.lines().last().unwrap_or_default().trim();
-                    let mut why = match status {
-                        Some(code) => format!("exited ({code})"),
-                        None => "was killed".to_owned(),
+                    let mut why = match (&broken, status) {
+                        (Some(err), _) => format!("sent a message Kiled can't read ({err})"),
+                        (None, Some(code)) => format!("exited ({code})"),
+                        (None, None) => "was killed".to_owned(),
                     };
-                    if !last.is_empty() {
+                    if broken.is_none() && !last.is_empty() {
                         why.push_str(": ");
                         why.push_str(last);
                     }
                     // One that never got going is most likely not installed (a rustup proxy
                     // without its component, a broken npm link). The hint goes first: the
                     // status bar cuts long text off at its end.
-                    if server.state == State::Starting {
+                    if server.state == State::Starting && broken.is_none() {
                         why = format!(
                             "didn't start, install with `{}` ({why})",
                             server.spec.install
@@ -530,7 +685,11 @@ mod tests {
         cx.new(|cx| {
             let mut lsp = Lsp::new(cx);
             lsp.path = Some("/bin:/usr/bin".into());
+            lsp.next_id = 1;
             lsp.servers.push(Server {
+                id: 0,
+                generation: 0,
+                project: None,
                 candidates: vec![spec],
                 spec,
                 root: std::env::temp_dir(),
@@ -561,9 +720,11 @@ mod tests {
         lsp.update(cx, |lsp, cx| {
             lsp.on_event(
                 0,
+                1,
                 Event::Exited {
                     status: None,
                     stderr: String::new(),
+                    broken: None,
                 },
                 cx,
             );
@@ -619,9 +780,11 @@ mod tests {
         lsp.update(cx, |lsp, cx| {
             lsp.on_event(
                 0,
+                0,
                 Event::Exited {
                     status: Some(1),
                     stderr: "error: Unknown binary 'rust-analyzer'".into(),
+                    broken: None,
                 },
                 cx,
             );
@@ -633,6 +796,137 @@ mod tests {
                  (exited (1): error: Unknown binary 'rust-analyzer')"
                     .into()
             )
+        );
+    }
+
+    /// A TOML file under a fresh folder, an editor showing it, and that editor's servers,
+    /// set to look for a `taplo` that isn't there (so nothing starts).
+    fn toml_editor<'a>(
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        PathBuf,
+        gpui::Entity<Editor>,
+        gpui::Entity<Lsp>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!("kiled-lsp-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.toml");
+        let (editor, cx) = crate::editor::tests::editor_with("", file.to_str(), cx);
+        let mut settings = Settings::default();
+        settings
+            .servers
+            .insert("taplo".into(), vec!["kiled-no-such-server".into()]);
+        cx.update(|_, cx| cx.set_global(settings));
+        let lsp = editor.read_with(cx, |editor, _| editor.lsp.clone());
+        lsp.update(cx, |lsp, _| lsp.path = Some("/bin:/usr/bin".into()));
+        (dir, editor, lsp, cx)
+    }
+
+    fn attach(
+        lsp: &gpui::Entity<Lsp>,
+        editor: &gpui::Entity<Editor>,
+        path: &Path,
+        folder: &Path,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Option<ServerId> {
+        let toml = language::for_path(path).unwrap();
+        let weak = editor.downgrade();
+        lsp.update(cx, |lsp, cx| {
+            lsp.attach(weak, toml, path, Some(folder), 0, &Rope::new(), cx)
+        })
+    }
+
+    #[gpui::test]
+    fn attach_after_stop_all_should_reuse_one_server(cx: &mut TestAppContext) {
+        let (dir, editor, lsp, cx) = toml_editor("reuse", cx);
+        let file = dir.join("a.toml");
+        let first = attach(&lsp, &editor, &file, &dir, cx);
+        lsp.update(cx, Lsp::stop_all);
+        let after_stop = lsp.read_with(cx, |lsp, _| lsp.servers.len());
+        let second = attach(&lsp, &editor, &file, &dir, cx);
+        let third = attach(&lsp, &editor, &dir.join("b.toml"), &dir, cx);
+        let (count, docs, state) = lsp.read_with(cx, |lsp, _| {
+            (
+                lsp.servers.len(),
+                lsp.servers[0].docs.len(),
+                lsp.servers[0].state.clone(),
+            )
+        });
+        // The stopped server is gone; the one after it was missing, and is looked for again
+        // (not doubled) when the next file opens.
+        assert_eq!(
+            (after_stop, count, docs, matches!(state, State::Missing(_))),
+            (0, 1, 2, true)
+        );
+        assert!(first.is_some() && second == third && first != second);
+        lsp.update(cx, |lsp, _| assert_eq!(lsp.status(first.unwrap()), None));
+    }
+
+    #[gpui::test]
+    fn a_dead_server_should_be_tried_again_and_restarted_in_place(cx: &mut TestAppContext) {
+        let (dir, editor, lsp, cx) = toml_editor("retry", cx);
+        let file = dir.join("a.toml");
+        let id = attach(&lsp, &editor, &file, &dir, cx).unwrap();
+        // Installed meanwhile: `[servers]` now names a program that exists.
+        let mut settings = Settings::default();
+        settings
+            .servers
+            .insert("taplo".into(), vec!["/bin/sleep".into(), "5".into()]);
+        cx.update(|_, cx| cx.set_global(settings));
+        lsp.update(cx, Lsp::retry_dead);
+        let retried = lsp.read_with(cx, |lsp, _| {
+            (
+                lsp.servers.len(),
+                lsp.servers[0].id,
+                lsp.servers[0].state.clone(),
+            )
+        });
+        lsp.update(cx, |lsp, cx| lsp.restart(Some("taplo"), cx));
+        let restarted = lsp.read_with(cx, |lsp, _| {
+            (lsp.servers[0].generation, lsp.servers[0].docs.len())
+        });
+        lsp.update(cx, Lsp::stop_all);
+        assert_eq!((retried, restarted), ((1, id, State::Starting), (3, 1)));
+    }
+
+    #[gpui::test]
+    fn diagnostics_should_reach_a_file_however_its_uri_is_spelled(cx: &mut TestAppContext) {
+        let (_dir, editor, lsp, cx) = toml_editor("uri", cx);
+        lsp.update(cx, |lsp, _| {
+            lsp.servers.push(Server {
+                id: 7,
+                generation: 1,
+                candidates: vec![&language::SERVERS[5]],
+                spec: &language::SERVERS[5],
+                root: PathBuf::from("/a+b"),
+                project: None,
+                state: State::Running,
+                client: None,
+                caps: protocol::Capabilities::default(),
+                docs: vec![(editor.downgrade(), protocol::uri_of(Path::new("/a+b/x.rs")))],
+                progress: BTreeMap::new(),
+                events_task: None,
+            });
+        });
+        let range = json!({"start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 0}});
+        lsp.update(cx, |lsp, cx| {
+            lsp.on_event(
+                7,
+                1,
+                Event::Notification {
+                    method: "textDocument/publishDiagnostics".into(),
+                    params: json!({"uri": "file:///a%2Bb/x.rs",
+                        "diagnostics": [{"range": range, "message": "bad"}]}),
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.doc.diagnostics().len()),
+            1
         );
     }
 
