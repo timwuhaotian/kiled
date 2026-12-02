@@ -7,6 +7,7 @@
 use std::{
     collections::VecDeque,
     ops::Range,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -23,6 +24,26 @@ use crate::{
 /// Above this size a file opens as plain text, without syntax or a language server: a parse
 /// that long would stall typing.
 pub const SYNTAX_LIMIT: usize = 8 * 1024 * 1024;
+
+/// A line longer than this (chars) turns syntax off for the whole document while it is there,
+/// as VS Code does: minified files are one huge line, and highlighting or reparsing it would
+/// stall every frame and keystroke.
+pub const LONG_LINE: usize = 20_000;
+
+/// Highlights reach this many chars past each side of the columns in view, so a long line is
+/// only highlighted around what is on screen.
+const HIGHLIGHT_MARGIN: usize = 256;
+
+/// Spans worked out for one view, kept until the text or the view changes: repaints that
+/// change neither (the cursor blinking, a selection moving) don't run the query again.
+#[derive(Debug)]
+struct HighlightCache {
+    generation: u64,
+    lines: Range<usize>,
+    cols: Range<usize>,
+    tab: usize,
+    spans: Arc<[(Range<usize>, Highlight)]>,
+}
 
 /// Typing (or deleting) this soon after the last, without moving the cursor, undoes as one.
 const COALESCE_WITHIN: Duration = Duration::from_millis(1500);
@@ -129,6 +150,55 @@ fn strip_bom(text: &str) -> (&str, bool) {
     }
 }
 
+/// Whether any line is longer than [`LONG_LINE`] chars. Halves the lines until a run of
+/// them is short enough as a whole, so it costs about one lookup per [`LONG_LINE`] chars of
+/// text, not one per line: cheap enough to run after every edit.
+fn has_long_line(rope: &Rope) -> bool {
+    let mut runs = Vec::new();
+    runs.push(0..rope.len_lines());
+    while let Some(lines) = runs.pop() {
+        let chars = rope.line_to_char(lines.end) - rope.line_to_char(lines.start);
+        if chars <= LONG_LINE {
+            continue;
+        }
+        if lines.len() == 1 {
+            if text::line_len(rope, lines.start) > LONG_LINE {
+                return true;
+            }
+            continue;
+        }
+        let middle = lines.start + lines.len() / 2;
+        runs.push(lines.start..middle);
+        runs.push(middle..lines.end);
+    }
+    false
+}
+
+/// The chars of `line` (its char range, without the break) worth highlighting for display
+/// columns `cols`: those in view and [`HIGHLIGHT_MARGIN`] either side. A short line is all
+/// of it, without walking it.
+fn column_window(rope: &Rope, line: Range<usize>, cols: &Range<usize>, tab: usize) -> Range<usize> {
+    if line.len() <= cols.end + HIGHLIGHT_MARGIN && cols.start <= HIGHLIGHT_MARGIN {
+        return line;
+    }
+    let mut col = 0;
+    let mut first = None;
+    let mut end = line.end;
+    for (index, ch) in rope.slice(line.clone()).chars().enumerate() {
+        if col >= cols.end {
+            end = line.start + index;
+            break;
+        }
+        let width = text::char_width(ch, col, tab);
+        if first.is_none() && col + width > cols.start {
+            first = Some(line.start + index);
+        }
+        col += width;
+    }
+    let first = first.unwrap_or(end);
+    first.saturating_sub(HIGHLIGHT_MARGIN).max(line.start)..(end + HIGHLIGHT_MARGIN).min(line.end)
+}
+
 /// Changes that undo or redo together.
 #[derive(Debug)]
 struct Step {
@@ -199,6 +269,15 @@ pub struct Document {
     marked: Option<Range<usize>>,
     /// The file's line breaks were mixed or had a lone `\r` when last read.
     mixed: bool,
+    /// Syntax is off because a line is over [`LONG_LINE`]; it comes back when none is.
+    long_lines: bool,
+    /// Bumped whenever the text or the tree changes, unlike `revision`, which undo reuses
+    /// and a preedit doesn't move: what the highlight cache is keyed by.
+    generation: u64,
+    highlight_cache: Option<HighlightCache>,
+    /// How many times the highlight query has run, for tests of the cache.
+    #[cfg(test)]
+    highlight_queries: usize,
 }
 
 impl Document {
@@ -232,6 +311,11 @@ impl Document {
             diagnostics: Vec::new(),
             marked: None,
             mixed,
+            long_lines: false,
+            generation: 0,
+            highlight_cache: None,
+            #[cfg(test)]
+            highlight_queries: 0,
         };
         this.set_language(language);
         this
@@ -304,9 +388,18 @@ impl Document {
     /// Changes the language (e.g. after Save As), parsing the text again.
     pub fn set_language(&mut self, language: Option<&'static Language>) {
         self.language = language;
+        self.generation += 1;
+        let small = self.rope.len_bytes() <= SYNTAX_LIMIT;
+        self.long_lines = language.is_some() && small && has_long_line(&self.rope);
         self.syntax = language
-            .filter(|_| self.rope.len_bytes() <= SYNTAX_LIMIT)
+            .filter(|_| small && !self.long_lines)
             .and_then(|language| Syntax::new(language, &self.rope));
+    }
+
+    /// Whether syntax is off because a line is longer than [`LONG_LINE`].
+    #[must_use]
+    pub fn has_long_lines(&self) -> bool {
+        self.long_lines
     }
 
     /// Whether the text is small enough for syntax and a language server.
@@ -330,6 +423,65 @@ impl Document {
             Some(syntax) => syntax.highlights(&self.rope, start..end),
             None => Vec::new(),
         }
+    }
+
+    /// Highlighted spans (bytes) for `lines`, only around display columns `cols` (tabs `tab`
+    /// wide) on lines long enough for that to matter: a frame of a minified file highlights
+    /// what is on screen, not the whole line. Kept until the text or the arguments change.
+    pub fn highlights_in(
+        &mut self,
+        lines: Range<usize>,
+        cols: Range<usize>,
+        tab: usize,
+    ) -> Arc<[(Range<usize>, Highlight)]> {
+        let Some(syntax) = &mut self.syntax else {
+            return Arc::from(Vec::new());
+        };
+        if let Some(cache) = &self.highlight_cache
+            && cache.generation == self.generation
+            && cache.lines == lines
+            && cache.cols == cols
+            && cache.tab == tab
+        {
+            return cache.spans.clone();
+        }
+        let rope = &self.rope;
+        let last = rope.len_lines();
+        // Byte ranges to query, a line's run joined to the next when they touch, so short
+        // lines make one query as before.
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for line in lines.start.min(last)..lines.end.min(last) {
+            let start = rope.line_to_char(line);
+            let end = text::line_end(rope, line);
+            let window = column_window(rope, start..end, &cols, tab);
+            // Up to the next line's start when the window reaches the end, as before.
+            let bytes = rope.char_to_byte(window.start)..if window.end == end {
+                rope.line_to_byte(line + 1)
+            } else {
+                rope.char_to_byte(window.end)
+            };
+            match ranges.last_mut() {
+                Some(range) if range.end == bytes.start => range.end = bytes.end,
+                _ => ranges.push(bytes),
+            }
+        }
+        let mut spans = Vec::new();
+        for range in ranges {
+            #[cfg(test)]
+            {
+                self.highlight_queries += 1;
+            }
+            spans.extend(syntax.highlights(rope, range));
+        }
+        let spans: Arc<[(Range<usize>, Highlight)]> = Arc::from(spans);
+        self.highlight_cache = Some(HighlightCache {
+            generation: self.generation,
+            lines,
+            cols,
+            tab,
+            spans: spans.clone(),
+        });
+        spans
     }
 
     /// Which state of the text this is; changes with every edit, undo and redo.
@@ -451,6 +603,7 @@ impl Document {
                 text: self.rope.slice(change.range.clone()).to_string(),
             })
             .collect();
+        self.generation += 1;
         // Last first: each change's offsets are still right when it is made, and the log
         // then reads in order for the server.
         for change in changes.iter().rev() {
@@ -467,9 +620,7 @@ impl Document {
             self.rope.remove(change.range.clone());
             self.rope.insert(change.range.start, &change.text);
         }
-        if let Some(syntax) = &mut self.syntax {
-            syntax.reparse(&self.rope);
-        }
+        self.update_syntax();
         if !self.diagnostics.is_empty() {
             // Starts are sorted, so they map in one pass; ends mostly are.
             let starts: Vec<usize> = self.diagnostics.iter().map(|d| d.range.start).collect();
@@ -590,6 +741,27 @@ impl Document {
         self.undo.push_back(entry);
         self.trim_undo(UNDO_ENTRIES, UNDO_BYTES);
         true
+    }
+
+    /// Brings the tree up to the text after an edit, turning syntax off while a line is over
+    /// [`LONG_LINE`] and back on (a full parse) once none is.
+    fn update_syntax(&mut self) {
+        if self.syntax.is_none() && !self.long_lines {
+            return;
+        }
+        // Checked before parsing, so a huge line pasted in is never parsed.
+        self.long_lines = has_long_line(&self.rope);
+        match (&mut self.syntax, self.long_lines) {
+            (Some(_), true) => self.syntax = None,
+            (Some(syntax), false) => syntax.reparse(&self.rope),
+            (None, false) => {
+                self.syntax = self
+                    .language
+                    .filter(|_| self.rope.len_bytes() <= SYNTAX_LIMIT)
+                    .and_then(|language| Syntax::new(language, &self.rope));
+            }
+            (None, true) => {}
+        }
     }
 
     /// Replaces the whole text with `text` from disk, as one undoable step, and marks it
@@ -831,6 +1003,8 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn doc(text: &str) -> Document {
@@ -870,6 +1044,129 @@ mod tests {
             replay.insert(start, &change.text);
         }
         replay.to_string()
+    }
+
+    fn json(text: &str) -> Document {
+        let json = crate::language::for_path(std::path::Path::new("a.json"));
+        Document::new(text, json, Indent::default())
+    }
+
+    /// A one-line JSON array of `items` objects, minified.
+    fn minified(items: usize) -> String {
+        let mut text = String::from("[");
+        for index in 0..items {
+            let _ = write!(text, "{{\"id\":{index},\"name\":\"item{index}\"}},");
+        }
+        text.push_str("1]\n");
+        text
+    }
+
+    #[test]
+    fn highlights_should_cover_only_visible_columns() {
+        // About 19k chars: long, but under the limit, so syntax stays on.
+        let text = minified(700);
+        let mut doc = json(&text);
+        let whole = doc.highlights(0..1);
+        let mut check = |cols: Range<usize>| {
+            let spans = doc.highlights_in(0..1, cols.clone(), 4);
+            let window = cols.start.saturating_sub(HIGHLIGHT_MARGIN)..cols.end + HIGHLIGHT_MARGIN;
+            // Every span within the window, and just what the whole line has there.
+            let expected: Vec<_> = whole
+                .iter()
+                .filter(|(range, _)| range.end > window.start && range.start < window.end)
+                .map(|(range, kind)| {
+                    (
+                        range.start.max(window.start)..range.end.min(window.end),
+                        *kind,
+                    )
+                })
+                .collect();
+            assert!(
+                spans
+                    .iter()
+                    .all(|(range, _)| window.start <= range.start && range.end <= window.end)
+            );
+            assert_eq!(spans.to_vec(), expected, "{cols:?}");
+            spans.len()
+        };
+        let (left, middle) = (check(0..100), check(10_000..10_100));
+        // The whole line has thousands of spans; a view of it, a few hundred at most.
+        assert!(
+            whole.len() > 2_000 && left < 300 && middle < 300,
+            "{} {left} {middle}",
+            whole.len()
+        );
+    }
+
+    #[test]
+    fn a_line_over_the_limit_should_turn_syntax_off_until_it_is_gone() {
+        let short = minified(10);
+        let long = minified(1_000); // about 27k chars
+        let mut doc = json(&short);
+        assert!(doc.syntax().is_some() && !doc.has_long_lines());
+        // Pasting the long line in turns syntax off, and undoing it brings it back.
+        doc.set_selections(Selections::single(Selection::cursor(
+            doc.rope().len_chars(),
+        )));
+        type_at_cursors(&mut doc, &long);
+        assert!(doc.syntax().is_none() && doc.has_long_lines());
+        assert!(doc.highlights_in(0..2, 0..100, 4).is_empty());
+        doc.undo();
+        assert!(doc.syntax().is_some() && !doc.has_long_lines());
+        assert!(!doc.highlights_in(0..1, 0..100, 4).is_empty());
+        // Opening one never parses it.
+        let opened = json(&long);
+        assert!(opened.syntax().is_none() && opened.has_long_lines());
+    }
+
+    #[test]
+    fn has_long_line_should_find_one_line_among_many() {
+        let mut text = "short line\n".repeat(5_000);
+        assert!(!has_long_line(&Rope::from(text.as_str())));
+        text.insert_str(30_000, &"x".repeat(LONG_LINE));
+        assert!(has_long_line(&Rope::from(text.as_str())));
+        // Exactly at the limit is still fine.
+        assert!(!has_long_line(&Rope::from("x".repeat(LONG_LINE).as_str())));
+    }
+
+    #[test]
+    fn cached_highlights_should_not_requery() {
+        let mut doc = json("{\"a\": 1}\n{\"b\": 2}\n");
+        let first = doc.highlights_in(0..2, 0..80, 4);
+        // A blink or a cursor move repaints with the same view and text: no query.
+        doc.set_selections(Selections::single(Selection::cursor(3)));
+        let again = doc.highlights_in(0..2, 0..80, 4);
+        assert_eq!((doc.highlight_queries, &*first), (1, &*again));
+        // Scrolling, or an edit, runs it again.
+        doc.highlights_in(0..1, 0..80, 4);
+        assert_eq!(doc.highlight_queries, 2);
+        type_at_cursors(&mut doc, " ");
+        doc.highlights_in(0..1, 0..80, 4);
+        assert_eq!(doc.highlight_queries, 3);
+    }
+
+    #[test]
+    fn many_cursor_edits_should_parse_to_the_same_tree_as_a_fresh_parse() {
+        // Editing the tree per change and reparsing once stays right however many cursors:
+        // a full reparse instead measured slower at every count tried (100 to 5000).
+        let rust = crate::language::for_path(std::path::Path::new("a.rs"));
+        let source = "fn f() { let x = 1; }\n".repeat(200);
+        for cursors in [1, 64, 200] {
+            let mut doc = Document::new(&source, rust, Indent::default());
+            let selections = (0..cursors)
+                .map(|line| Selection::cursor(doc.rope().line_to_char(line) + 17))
+                .collect();
+            doc.set_selections(Selections::from_vec(selections, 0));
+            type_at_cursors(&mut doc, "\"s");
+            let mut fresh = Document::new(&text(&doc), rust, Indent::default());
+            let tree = |doc: &Document| {
+                doc.syntax()
+                    .map(|syntax| syntax.tree().root_node().to_sexp())
+            };
+            assert_eq!(tree(&doc), tree(&fresh), "{cursors} cursors");
+            let lines = doc.rope().len_lines();
+            assert_eq!(doc.highlights(0..lines), fresh.highlights(0..lines));
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use gpui::{
 use kiled_core::{
     document::Severity,
     language::Highlight,
-    selection::Selections,
+    selection::Selection,
     text::{self, char_width},
 };
 use ropey::Rope;
@@ -334,7 +334,7 @@ fn text_width(available: Pixels, gutter: Pixels, scrollbar: bool) -> Pixels {
 
 /// Lines holding an empty selection, sorted and unique, for the current-line
 /// background and the brighter numbers.
-fn cursor_lines(selections: &Selections, rope: &Rope) -> Vec<usize> {
+fn cursor_lines(selections: &[Selection], rope: &Rope) -> Vec<usize> {
     let mut lines: Vec<usize> = selections
         .iter()
         .filter(|selection| selection.is_empty())
@@ -343,6 +343,77 @@ fn cursor_lines(selections: &Selections, rope: &Rope) -> Vec<usize> {
     lines.sort_unstable();
     lines.dedup();
     lines
+}
+
+/// Columns farther left than the view still drawn exactly: below this the char is off the
+/// text area by more than its 2 px clip slack, so where exactly doesn't show.
+const LEFT_SLACK: usize = 2;
+
+/// The display columns of the lines in view, walked once per line up to the view instead of
+/// from the line's start for every selection, match and cursor on it: on a long line, scrolled
+/// right, each of those would be a walk of the whole way.
+struct Columns<'a> {
+    rope: &'a Rope,
+    tab: usize,
+    first_line: usize,
+    last_col: usize,
+    /// Per line in view: the first char that reaches [`LEFT_SLACK`] columns left of the view,
+    /// and its column.
+    anchors: Vec<(usize, usize)>,
+}
+
+impl<'a> Columns<'a> {
+    fn new(rope: &'a Rope, lines: Range<usize>, cols: Range<usize>, tab: usize) -> Self {
+        let from = cols.start.saturating_sub(LEFT_SLACK);
+        let first_line = lines.start;
+        let anchors = lines
+            .map(|line| {
+                let start = rope.line_to_char(line);
+                let mut col = 0;
+                for (index, ch) in rope
+                    .slice(start..text::line_end(rope, line))
+                    .chars()
+                    .enumerate()
+                {
+                    let width = char_width(ch, col, tab);
+                    if col + width >= from {
+                        return (start + index, col);
+                    }
+                    col += width;
+                }
+                (text::line_end(rope, line), col)
+            })
+            .collect();
+        Self {
+            rope,
+            tab,
+            first_line,
+            last_col: cols.end.saturating_sub(1),
+            anchors,
+        }
+    }
+
+    /// Where `line` (in view) starts being drawn: a char offset and its column.
+    fn anchor(&self, line: usize) -> (usize, usize) {
+        self.anchors[line - self.first_line]
+    }
+
+    /// The column of `offset` on `line` (in view), exact wherever it can show: one left of
+    /// the anchor is 0, and one right of the view is just past it, both drawn off the text
+    /// area as before.
+    fn column(&self, line: usize, offset: usize) -> usize {
+        let (anchor, mut col) = self.anchor(line);
+        if offset < anchor {
+            return 0;
+        }
+        for ch in self.rope.slice(anchor..offset).chars() {
+            if col > self.last_col {
+                break;
+            }
+            col += char_width(ch, col, self.tab);
+        }
+        col
+    }
 }
 
 /// Scrolls to what the editor asked to reveal, keeping a margin of lines and columns.
@@ -437,9 +508,22 @@ fn layout(
         point(text_left + text_width, bounds.bottom()),
     );
 
-    let highlights = editor.doc.highlights(first..last);
+    // Cached by the document: a repaint for the blink doesn't query again.
+    let highlights = editor
+        .doc
+        .highlights_in(first..last, first_col..last_col + 1, tab);
     let rope = editor.doc.rope();
-    let selections = editor.doc.selections();
+    let columns = Columns::new(rope, first..last, first_col..last_col + 1, tab);
+    let view_start = rope.line_to_char(first.min(line_count.saturating_sub(1)));
+    let view_end = text::line_end(rope, last.saturating_sub(1));
+    // Only the selections that reach the view (they are sorted and don't overlap, so their
+    // ends are sorted too): ten thousand cursors elsewhere cost nothing per frame.
+    let selections = {
+        let all = editor.doc.selections().as_slice();
+        let from = all.partition_point(|selection| selection.end() < view_start);
+        let to = from + all[from..].partition_point(|selection| selection.start() <= view_end);
+        &all[from..to]
+    };
     let mut backgrounds = Vec::new();
     let cursor_lines = cursor_lines(selections, rope);
     for &line in &cursor_lines {
@@ -467,14 +551,14 @@ fn layout(
         let end_line = rope.char_to_line(range.end);
         for line in start_line.max(first)..=end_line.min(last.saturating_sub(1)) {
             let start = if line == start_line {
-                text::column(rope, range.start, tab)
+                columns.column(line, range.start)
             } else {
                 0
             };
             let end = if line == end_line {
-                text::column(rope, range.end, tab)
+                columns.column(line, range.end)
             } else {
-                text::column(rope, text::line_end(rope, line), tab) + 1
+                columns.column(line, text::line_end(rope, line)) + 1
             };
             if let Some((left, right)) = clip(x_of(start), x_of(end)) {
                 quads.push(fill(
@@ -490,11 +574,9 @@ fn layout(
     // Find matches below the selections, as in VS Code: the selection follows a match
     // while typing, and must stay visible on top of it.
     if let Some(find) = &editor.find {
-        let first_char = rope.line_to_char(first);
-        let last_char = rope.line_to_char(last.min(rope.len_lines().saturating_sub(1)));
-        let from = find.matches.partition_point(|found| found.end < first_char);
+        let from = find.matches.partition_point(|found| found.end < view_start);
         for (index, found) in find.matches.iter().enumerate().skip(from) {
-            if found.start > text::line_end(rope, rope.char_to_line(last_char)) {
+            if found.start > view_end {
                 break;
             }
             let color = if Some(index) == find.current {
@@ -502,10 +584,27 @@ fn layout(
             } else {
                 colors.find_match
             };
-            range_quads(found, color, &mut backgrounds);
+            if found.is_empty() {
+                // A zero-length match (`^`, `\b`) is a caret-wide mark where it is.
+                let line = rope.char_to_line(found.start);
+                let x = x_of(columns.column(line, found.start));
+                if (first..last).contains(&line)
+                    && let Some((left, right)) = clip(x, x + px(2.))
+                {
+                    backgrounds.push(fill(
+                        Bounds::from_corners(
+                            point(left, y_of(line)),
+                            point(right, y_of(line) + line_height),
+                        ),
+                        color,
+                    ));
+                }
+            } else {
+                range_quads(found, color, &mut backgrounds);
+            }
         }
     }
-    for selection in selections.iter() {
+    for selection in selections {
         range_quads(&selection.range(), colors.selection, &mut backgrounds);
     }
 
@@ -526,8 +625,6 @@ fn layout(
             .find(|(kind, _)| *kind == severity)
             .map_or(colors.text, |(_, color)| *color)
     };
-    let view_start = rope.line_to_char(first.min(line_count.saturating_sub(1)));
-    let view_end = text::line_end(rope, last.saturating_sub(1));
     let in_view: Vec<(Range<usize>, Severity)> = diagnostics
         .iter()
         .filter(|diagnostic| {
@@ -545,9 +642,10 @@ fn layout(
     for line in first..last {
         let line_start = rope.line_to_char(line);
         let line_end = text::line_end(rope, line);
-        let mut byte = rope.line_to_byte(line);
+        // From the column walk's anchor: the chars before it are left of the view.
+        let (anchor, mut col) = columns.anchor(line);
+        let mut byte = rope.char_to_byte(anchor);
         let y = y_of(line);
-        let mut col = 0;
         let mut segment = Segment::new(0);
         let mut flush = |segment: &mut Segment, next_col: usize| {
             if !segment.text.is_empty() {
@@ -569,8 +667,8 @@ fn layout(
                 *severity != Severity::Hint && range.start <= line_end && range.end > line_start
             })
             .collect();
-        for (index, ch) in rope.slice(line_start..line_end).chars().enumerate() {
-            let offset = line_start + index;
+        for (index, ch) in rope.slice(anchor..line_end).chars().enumerate() {
+            let offset = anchor + index;
             let width = char_width(ch, col, tab);
             while spans.peek().is_some_and(|(range, _)| range.end <= byte) {
                 spans.next();
@@ -643,12 +741,12 @@ fn layout(
 
     let mut cursors = Vec::new();
     if focused && editor.cursor_visible {
-        for selection in selections.iter() {
+        for selection in selections {
             let line = rope.char_to_line(selection.head);
             if !(first..last).contains(&line) {
                 continue;
             }
-            let x = x_of(text::column(rope, selection.head, tab));
+            let x = x_of(columns.column(line, selection.head));
             cursors.push(fill(
                 Bounds::new(point(x, y_of(line)), size(px(2.), line_height)),
                 colors.cursor,
@@ -704,6 +802,28 @@ mod tests {
     }
 
     #[test]
+    fn columns_should_match_a_walk_from_the_line_start_wherever_they_show() {
+        let rope = Rope::from("a\tb中c".repeat(40) + "\n\tx\n");
+        for (first_col, last_col) in [(0, 20), (13, 40), (100, 130)] {
+            let columns = Columns::new(&rope, 0..2, first_col..last_col + 1, 4);
+            for offset in 0..=text::line_end(&rope, 0) {
+                let exact = text::column(&rope, offset, 4);
+                let fast = columns.column(0, offset);
+                if offset < columns.anchor(0).0 {
+                    // Off the text area's left edge by more than its clip slack.
+                    assert!(fast == 0 && exact + LEFT_SLACK < first_col, "{offset}");
+                } else if exact > last_col {
+                    assert!(fast > last_col, "{offset}");
+                } else {
+                    assert_eq!(fast, exact, "{offset} in {first_col}..={last_col}");
+                }
+            }
+        }
+        let columns = Columns::new(&rope, 1..2, 0..10, 4);
+        assert_eq!(columns.column(1, rope.line_to_char(1) + 1), 4);
+    }
+
+    #[test]
     fn cursor_lines_should_keep_empty_lines_sorted_and_unique() {
         let rope = Rope::from("ab\ncd\nef\n");
         let selections = Selections::from_vec(
@@ -715,6 +835,6 @@ mod tests {
             ],
             10,
         );
-        assert_eq!(cursor_lines(&selections, &rope), vec![0, 2]);
+        assert_eq!(cursor_lines(selections.as_slice(), &rope), vec![0, 2]);
     }
 }
