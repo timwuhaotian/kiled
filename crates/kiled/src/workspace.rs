@@ -100,6 +100,9 @@ const PROJECT_FILE_LIMIT: usize = 200_000;
 const RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 /// Files opened lately that Quick Open lists first.
 const RECENT_LIMIT: usize = 30;
+/// Places Back keeps; the oldest goes first. Each holds an anchor its editor maps
+/// through every edit.
+const BACK_LIMIT: usize = 100;
 
 /// The menu's width; rows are 24 px tall with 1 px of padding around the box.
 /// Notices shown at once; an older one gives way to a newer.
@@ -251,6 +254,33 @@ enum Listing {
     Done(Instant),
 }
 
+/// Which tabs a disk check looks at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DiskScope {
+    All,
+    Only(Vec<EntityId>),
+}
+
+impl DiskScope {
+    /// One check covering both.
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Only(mut one), Self::Only(other)) => {
+                one.extend(other);
+                Self::Only(one)
+            }
+            _ => Self::All,
+        }
+    }
+
+    fn covers(&self, editor: EntityId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(editors) => editors.contains(&editor),
+        }
+    }
+}
+
 /// What the window's frame shows, set again only when it changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TitleBar {
@@ -338,6 +368,13 @@ pub struct Workspace {
     walks: usize,
     /// The open files' look at the disk on activation ([`Self::check_disk`]).
     disk_task: Option<Task<()>>,
+    /// A disk check is under way.
+    disk_running: bool,
+    /// One asked for while another ran: it starts when that one ends.
+    disk_again: Option<DiskScope>,
+    /// Disk checks finished, to show that one asked for during another waits for it.
+    #[cfg(test)]
+    disk_checks: usize,
     /// Files opened lately, the latest first, for Quick Open.
     recent: Vec<PathBuf>,
     sidebar: bool,
@@ -456,6 +493,10 @@ impl Workspace {
             #[cfg(test)]
             walks: 0,
             disk_task: None,
+            disk_running: false,
+            disk_again: None,
+            #[cfg(test)]
+            disk_checks: 0,
             recent: Vec::new(),
             sidebar: launch.sidebar,
             notices: Vec::new(),
@@ -934,9 +975,12 @@ impl Workspace {
             }
             EditorEvent::Jumped(from) => {
                 if let Some(location) = location_in(editor, *from, cx) {
-                    self.back.push(location);
+                    self.push_back(location, cx);
                     self.clear_forward(cx);
                 }
+            }
+            EditorEvent::DiskCheckOwed => {
+                self.request_disk_check(DiskScope::Only(vec![editor.entity_id()]), cx);
             }
             EditorEvent::ContextMenu { position } => {
                 self.show_editor_menu(*position, window, cx);
@@ -1803,14 +1847,30 @@ impl Workspace {
     /// reloaded while its check ran keeps what it has: [`Editor::apply_disk_check`]
     /// refuses a check its editor has moved past.
     fn check_disk(&mut self, cx: &mut Context<Self>) {
+        self.request_disk_check(DiskScope::All, cx);
+    }
+
+    /// One check runs at a time: one asked for meanwhile (the app switched to and away
+    /// again on a slow disk) waits for it rather than cancelling it, so each ends and is
+    /// applied; checks asked for while one runs make one more, covering them all.
+    fn request_disk_check(&mut self, scope: DiskScope, cx: &mut Context<Self>) {
+        if self.disk_running {
+            self.disk_again = Some(match self.disk_again.take() {
+                Some(queued) => queued.merge(scope),
+                None => scope,
+            });
+            return;
+        }
         let checks: Vec<(WeakEntity<Editor>, DiskCheck)> = self
             .editors
             .iter()
+            .filter(|editor| scope.covers(editor.entity_id()))
             .filter_map(|editor| Some((editor.downgrade(), editor.read(cx).disk_check()?)))
             .collect();
         if checks.is_empty() {
             return;
         }
+        self.disk_running = true;
         let run = cx.background_spawn(async move {
             checks
                 .into_iter()
@@ -1820,10 +1880,22 @@ impl Workspace {
         self.disk_task = Some(cx.spawn(async move |this, cx| {
             let reports = run.await;
             let _ = this.update(cx, |this, cx| {
+                this.disk_running = false;
+                #[cfg(test)]
+                {
+                    this.disk_checks += 1;
+                }
                 for (editor, report) in reports {
-                    if let Some(editor) = editor.upgrade() {
+                    // A tab closed meanwhile is gone from the window, though something
+                    // may still hold its editor: nothing to reload or tell.
+                    if let Some(editor) = editor.upgrade()
+                        && this.editors.contains(&editor)
+                    {
                         this.apply_disk_report(&editor, report, cx);
                     }
+                }
+                if let Some(scope) = this.disk_again.take() {
+                    this.request_disk_check(scope, cx);
                 }
                 cx.notify();
             });
@@ -2223,7 +2295,7 @@ impl Workspace {
                 let here = self.location(cx);
                 if self.open_path(&path, true, window, cx).is_some() {
                     if let Some(here) = here {
-                        self.back.push(here);
+                        self.push_back(here, cx);
                         self.clear_forward(cx);
                     }
                 } else if let Some(here) = here {
@@ -2276,6 +2348,26 @@ impl Workspace {
         }
     }
 
+    /// Files `location` for Back, letting the oldest go past [`BACK_LIMIT`].
+    fn push_back(&mut self, location: Location, cx: &mut App) {
+        self.back.push(location);
+        let over = self.back.len().saturating_sub(BACK_LIMIT);
+        let kept = self.back.split_off(over);
+        for location in std::mem::replace(&mut self.back, kept) {
+            self.release_location(&location, cx);
+        }
+    }
+
+    /// Back and Forward places in `editor` follow it to `path`, where Save As put it:
+    /// once its tab closes, they are reached by path.
+    fn follow_save_as(&mut self, editor: EntityId, path: &Path) {
+        for location in self.back.iter_mut().chain(&mut self.forward) {
+            if location.anchor.is_some_and(|(id, _)| id == editor) {
+                path.clone_into(&mut location.path);
+            }
+        }
+    }
+
     /// A new jump drops what Forward had.
     fn clear_forward(&mut self, cx: &mut App) {
         for location in std::mem::take(&mut self.forward) {
@@ -2298,10 +2390,24 @@ impl Workspace {
             if back {
                 self.forward.push(here);
             } else {
-                self.back.push(here);
+                self.push_back(here, cx);
             }
         }
-        if let Some(editor) = self.open_path(&target.path, true, window, cx) {
+        // Its editor, while open: the place is in its text, wherever Save As has put
+        // the file since.
+        let open = target.anchor.and_then(|(id, _)| {
+            self.editors
+                .iter()
+                .position(|editor| editor.entity_id() == id)
+        });
+        let editor = match open {
+            Some(index) => {
+                self.activate(index, window, cx);
+                self.editors.get(index).cloned()
+            }
+            None => self.open_path(&target.path, true, window, cx),
+        };
+        if let Some(editor) = editor {
             editor.update(cx, |editor, cx| {
                 editor.select_and_center(offset..offset, cx);
             });
@@ -2435,8 +2541,13 @@ async fn save_as(
         other.update(cx, Editor::detach_server).ok()?;
     }
     let saved = editor
-        .update(cx, |editor, cx| editor.save_as(path, folder.as_deref(), cx))
+        .update(cx, |editor, cx| {
+            editor.save_as(path.clone(), folder.as_deref(), cx)
+        })
         .ok();
+    if matches!(saved, Some(Ok(()))) {
+        let _ = this.update(cx, |this, _| this.follow_save_as(saving, &path));
+    }
     if let Some(other) = other {
         let _ = this.update_in(cx, |this, window, cx| {
             if matches!(saved, Some(Ok(()))) {
@@ -5379,5 +5490,144 @@ mod tests {
         });
         let tabs = workspace.read_with(cx, |this, _| this.editors.len());
         assert_eq!(tabs, 2);
+    }
+
+    #[gpui::test]
+    fn back_after_save_as_should_return_to_the_saved_tab(cx: &mut TestAppContext) {
+        let dir = scratch("back-save-as");
+        std::fs::write(dir.join("notes.txt"), "a\nb\nc\nd\n").unwrap();
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        let editor = workspace.read_with(cx, |this, _| this.active_editor().unwrap().clone());
+        editor.update(cx, |editor, cx| editor.select_and_center(6..6, cx));
+        workspace.update(cx, |this, cx| {
+            let here = this.location(cx).unwrap();
+            this.push_back(here, cx);
+        });
+        editor.update(cx, |editor, cx| editor.select_and_center(0..0, cx));
+        let (_, paths) = save_as_onto(&workspace, dir.join("b.txt"), None, cx);
+        workspace.update_in(cx, |this, window, cx| this.navigate(true, window, cx));
+        let (tabs, head) = workspace.read_with(cx, |this, cx| {
+            let active = this.active_editor().unwrap().read(cx);
+            (
+                this.editors
+                    .iter()
+                    .map(|editor| editor.read(cx).path().map(Path::to_owned))
+                    .collect::<Vec<_>>(),
+                (
+                    active.path().map(Path::to_owned),
+                    active.document().selections().primary().head,
+                ),
+            )
+        });
+        // "d" moved from 6 to 11 with "mine " typed above it before the save.
+        assert_eq!(paths, vec![Some(dir.join("b.txt"))]);
+        assert_eq!(
+            (tabs, head),
+            (vec![Some(dir.join("b.txt"))], (Some(dir.join("b.txt")), 11))
+        );
+    }
+
+    #[gpui::test]
+    fn back_should_follow_save_as_after_the_tab_closes(cx: &mut TestAppContext) {
+        let dir = scratch("back-save-as-closed");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        workspace.update(cx, |this, cx| {
+            let here = this.location(cx).unwrap();
+            this.push_back(here, cx);
+        });
+        save_as_onto(&workspace, dir.join("b.txt"), None, cx);
+        workspace.update_in(cx, |this, window, cx| {
+            this.remove_editor(0, window, cx);
+            this.navigate(true, window, cx);
+        });
+        let open = workspace.read_with(cx, |this, cx| {
+            this.editors
+                .iter()
+                .map(|editor| editor.read(cx).path().map(Path::to_owned))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(open, vec![Some(dir.join("b.txt"))]);
+    }
+
+    #[gpui::test]
+    fn back_should_keep_at_most_its_limit_and_release_the_rest(cx: &mut TestAppContext) {
+        let dir = scratch("back-limit");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        let editor = workspace.read_with(cx, |this, _| this.active_editor().unwrap().clone());
+        let (len, first) = workspace.update(cx, |this, cx| {
+            let first = this.location(cx).unwrap();
+            let anchor = first.anchor.unwrap().1;
+            this.push_back(first, cx);
+            for _ in 0..BACK_LIMIT + 20 {
+                let here = this.location(cx).unwrap();
+                this.push_back(here, cx);
+            }
+            (this.back.len(), anchor)
+        });
+        let held = editor.read_with(cx, |editor, _| editor.resolve(first));
+        assert_eq!((len, held), (BACK_LIMIT, None));
+    }
+
+    #[gpui::test]
+    fn a_change_found_while_composing_should_reload_once_the_composition_ends(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+        let dir = scratch("check-composing");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        let editor = workspace.read_with(cx, |this, _| this.active_editor().unwrap().clone());
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "zh", None, window, cx);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir.join("notes.txt"), "changed elsewhere\n").unwrap();
+        workspace.update_in(cx, Workspace::on_activated);
+        cx.run_until_parked();
+        let text = |cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.document().rope().to_string())
+        };
+        let during = text(cx);
+        // The IME cancels the composition.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            (during.as_str(), text(cx).as_str()),
+            ("zhhello\n", "changed elsewhere\n")
+        );
+    }
+
+    #[gpui::test]
+    fn a_disk_check_asked_for_during_another_should_wait_for_it(cx: &mut TestAppContext) {
+        let dir = scratch("one-disk-check");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        cx.run_until_parked();
+        let before = workspace.read_with(cx, |this, _| this.disk_checks);
+        workspace.update(cx, |this, cx| {
+            this.check_disk(cx);
+            this.check_disk(cx);
+            this.check_disk(cx);
+        });
+        cx.run_until_parked();
+        let after = workspace.read_with(cx, |this, _| this.disk_checks - before);
+        // The first isn't cancelled; the two asked for meanwhile make one more.
+        assert_eq!(after, 2);
+    }
+
+    #[gpui::test]
+    fn a_tab_closed_during_a_disk_check_should_be_left_alone(cx: &mut TestAppContext) {
+        let dir = scratch("check-closed");
+        let (workspace, cx) = workspace(two_files(&dir), cx);
+        let editor = workspace.read_with(cx, |this, _| this.editors[0].clone());
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir.join("notes.txt"), "changed elsewhere\n").unwrap();
+        workspace.update_in(cx, |this, window, cx| {
+            this.check_disk(cx);
+            this.remove_editor(0, window, cx);
+        });
+        cx.run_until_parked();
+        let text = editor.read_with(cx, |editor, _| editor.document().rope().to_string());
+        assert_eq!(text, "hello\n");
     }
 }

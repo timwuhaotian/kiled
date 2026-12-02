@@ -227,6 +227,9 @@ pub enum EditorEvent {
     Jumped(usize),
     /// The user right-clicked the editor; the workspace shows its menu at `position`.
     ContextMenu { position: Point<Pixels> },
+    /// A composition that put off taking a change on disk ended: the file wants looking
+    /// at again.
+    DiskCheckOwed,
 }
 
 /// Where the next frame scrolls to.
@@ -320,6 +323,10 @@ pub struct Editor {
     pub(crate) message: Option<SharedString>,
     /// The file changed on disk while this had unsaved edits, and the user was told.
     pub(crate) conflict: bool,
+    /// A disk check found the file changed while a composition was under way, and took
+    /// nothing: its preedit isn't text to keep or to replace. When the composition ends,
+    /// [`EditorEvent::DiskCheckOwed`] asks for another.
+    disk_check_owed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -383,6 +390,7 @@ impl Editor {
             pull_task: None,
             message: None,
             conflict: false,
+            disk_check_owed: false,
             _subscriptions: subscriptions,
         }
     }
@@ -733,8 +741,12 @@ impl Editor {
                     self.conflict = true;
                     DiskOutcome::Conflict { newly }
                 } else {
-                    // Undone back to the saved text while the read ran: the next check
-                    // reloads.
+                    // Composing (the preedit isn't an edit, but the text isn't the file's
+                    // either): looked at again once the composition ends. Else undone back
+                    // to the saved text while the read ran: the next check reloads.
+                    if self.doc.marked().is_some() {
+                        self.disk_check_owed = true;
+                    }
                     DiskOutcome::Stale
                 }
             }
@@ -813,6 +825,11 @@ impl Editor {
         self.refresh_completion(cx);
         self.moved(cx);
         self.title_changed(cx);
+        // Every way a composition ends (committed, cancelled, emptied) comes through here.
+        if self.disk_check_owed && self.doc.marked().is_none() {
+            self.disk_check_owed = false;
+            cx.emit(EditorEvent::DiskCheckOwed);
+        }
     }
 
     /// The cursors moved (or the text changed): scroll to them and keep the cursor solid.
@@ -2448,6 +2465,39 @@ pub(crate) mod tests {
         assert_eq!(
             (saved, outcome, after),
             (Ok(()), DiskOutcome::Stale, ("a.txt".into(), false))
+        );
+    }
+
+    #[gpui::test]
+    fn a_change_on_disk_found_while_composing_should_be_looked_at_again_after(
+        cx: &mut TestAppContext,
+    ) {
+        let path = scratch("check-while-composing").join("a.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let (editor, cx) = editor_on(&path, cx);
+        let owed = count_events(&editor, |event| *event == EditorEvent::DiskCheckOwed, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "zh", None, window, cx);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "two\n").unwrap();
+        let check = editor.read_with(cx, |editor, _| editor.disk_check().unwrap());
+        let outcome = editor.update(cx, |editor, cx| editor.apply_disk_check(check.run(), cx));
+        let during = owed.get();
+        // The IME cancels: the preedit goes, leaving the text as it was read.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+        let state = editor.update(cx, Editor::check_disk);
+        assert_eq!(
+            (outcome, during, owed.get(), state, text(&editor, cx)),
+            (
+                DiskOutcome::Stale,
+                0,
+                1,
+                DiskState::Changed,
+                "two\n".to_owned()
+            )
         );
     }
 

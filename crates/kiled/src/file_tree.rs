@@ -222,7 +222,7 @@ impl FileTree {
             (listings, gone, target_gone)
         });
         self.relist = Some(cx.spawn(async move |this, cx| {
-            let (listings, gone, target_gone) = read.await;
+            let (mut listings, gone, target_gone) = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -239,6 +239,9 @@ impl FileTree {
                 this.listings.retain(|dir, _| {
                     expanded.contains(dir) && !listings.contains_key(dir) && !gone.contains(dir)
                 });
+                // A folder collapsed while it was read keeps no listing, as the others
+                // collapsed don't: expanding it again reads it then.
+                listings.retain(|dir, _| expanded.contains(dir));
                 this.listings.extend(listings);
                 this.rebuild();
                 cx.notify();
@@ -953,6 +956,27 @@ mod tests {
             (before, after),
             (vec!["src".to_owned()], vec!["new.txt".to_owned()])
         );
+    }
+
+    #[gpui::test]
+    fn a_folder_collapsed_during_a_background_refresh_should_keep_no_listing(
+        cx: &mut TestAppContext,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("kiled-tree-relist-collapse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let src = dir.join("src");
+        let tree = cx.new(FileTree::new);
+        tree.update(cx, |tree, cx| {
+            tree.set_root(Some(dir.clone()), cx);
+            tree.expand(&src, cx);
+            tree.refresh_in_background(cx);
+            tree.toggle_expanded(&src, cx);
+        });
+        cx.run_until_parked();
+        let listed = tree.read_with(cx, |tree, _| tree.listings.contains_key(&src));
+        assert!(!listed);
     }
 
     #[gpui::test]
