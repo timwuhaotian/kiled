@@ -5,13 +5,17 @@
 //! any file on the Mac, after `>` too.
 
 use std::{
+    cmp::Ordering,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{self, AtomicU64},
+    },
 };
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    KeyBinding, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window,
+    KeyBinding, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
     actions, div, prelude::*, px, uniform_list,
 };
 use kiled_core::fuzzy;
@@ -43,6 +47,12 @@ const ROW_HEIGHT: f32 = 26.;
 /// What a recent file scores on top of its match: ahead of an equally good file, behind a
 /// clearly better one (a word start is worth as much).
 const RECENT_BONUS: i64 = 16;
+/// Files from which Quick Open scores off the main thread: scoring 200k paths takes tens of
+/// milliseconds, a dropped frame or more per key, while a few thousand take well under one
+/// and are ranked at once, so a small folder's list never lags a key behind.
+const BACKGROUND_FROM: usize = 5_000;
+/// Candidates scored between checks that the query is still the one typed.
+const CANCEL_EVERY: usize = 1_024;
 
 /// The files Quick Open searches.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -147,36 +157,54 @@ fn path_split(text: &str) -> (PathBuf, String, String) {
     }
 }
 
-/// Entries of `dir` whose name matches `partial` fuzzily, best first (ties by name),
-/// each with the matched chars; an empty partial lists the folder whole, by name.
-fn path_entries(dir: &Path, partial: &str) -> Vec<(PathBuf, Vec<usize>)> {
-    let mut found: Vec<(i64, PathBuf, Vec<usize>)> = std::fs::read_dir(dir)
+/// An entry of a folder being completed in path mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Listed {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+}
+
+/// What `dir` holds, read once per folder typed: each key in the same folder only matches
+/// again. The kind comes with the entry (no `stat` each); only a link is followed, to show
+/// a linked folder as one.
+fn list_dir(dir: &Path) -> Vec<Listed> {
+    std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
-        .filter_map(|entry| {
+        .map(|entry| {
             let path = entry.path();
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            fuzzy::score(partial, &name).map(|(score, positions)| (score, path, positions))
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => path.is_dir(),
+                Ok(kind) => kind.is_dir(),
+                Err(_) => false,
+            };
+            Listed { path, name, is_dir }
+        })
+        .collect()
+}
+
+/// Entries whose name matches `partial` fuzzily, best first (ties by name), each with the
+/// matched chars; an empty partial lists the folder whole, by name.
+fn match_entries<'a>(listed: &'a [Listed], partial: &str) -> Vec<(&'a Listed, Vec<usize>)> {
+    let query = fuzzy::Query::new(partial);
+    let mut found: Vec<(i64, &Listed, Vec<usize>)> = listed
+        .iter()
+        .filter_map(|entry| {
+            query
+                .score(&entry.name)
+                .map(|(score, positions)| (score, entry, positions))
         })
         .collect();
-    found.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| {
-            a.1.file_name()
-                .map(|name| name.to_string_lossy().to_lowercase())
-                .cmp(
-                    &b.1.file_name()
-                        .map(|name| name.to_string_lossy().to_lowercase()),
-                )
-        })
+    found.sort_by_cached_key(|(score, entry, _)| {
+        (std::cmp::Reverse(*score), entry.name.to_lowercase())
     });
     found.truncate(PATH_LIMIT);
     found
         .into_iter()
-        .map(|(_, path, positions)| (path, positions))
+        .map(|(_, entry, positions)| (entry, positions))
         .collect()
 }
 
@@ -204,6 +232,16 @@ pub struct Picker {
     /// Entries under the folder a typed path is in, as they are typed: the path,
     /// the matched chars in its name, the text completing it, and whether a folder.
     path_entries: Vec<(PathBuf, Vec<usize>, String, bool)>,
+    /// The folder path mode last listed, and what it holds, kept while the typed path stays
+    /// in it.
+    folder_listing: Option<(PathBuf, Vec<Listed>)>,
+    /// Bumped by each change of the query or the files; a file ranking started for an
+    /// older one is dropped (and stops early), so the last query's results win.
+    generation: Arc<AtomicU64>,
+    /// The generation `matches` were made for.
+    ranked: u64,
+    /// Files being ranked off the main thread.
+    ranking: Option<Task<()>>,
     selected: usize,
     scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -252,6 +290,10 @@ impl Picker {
             matches: Vec::new(),
             found: None,
             path_entries: Vec::new(),
+            folder_listing: None,
+            generation: Arc::new(AtomicU64::new(0)),
+            ranked: 0,
+            ranking: None,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
@@ -281,6 +323,8 @@ impl Picker {
         }
         self.duplicates = duplicates(&files);
         self.files = files;
+        // The matches index the old files; none are shown until the new ones are ranked.
+        self.matches.clear();
         self.update_matches(cx);
     }
 
@@ -300,6 +344,8 @@ impl Picker {
             field.set_text("", cx);
             field.type_text(prefix, cx);
         });
+        // The folder may have changed since it was listed.
+        self.folder_listing = None;
         self.update_matches(cx);
     }
 
@@ -319,68 +365,149 @@ impl Picker {
     }
 
     fn update_matches(&mut self, cx: &mut Context<Self>) {
+        let generation = self.generation.fetch_add(1, atomic::Ordering::Relaxed) + 1;
+        // Whatever was being ranked is for an older query now.
+        self.ranking = None;
         let text = self.query.read(cx).text().to_owned();
         let (mode, query) = mode_of(&text);
-        self.matches = match mode {
-            Mode::Files => rank(
-                query,
-                &self.files.recent,
-                &self.files.project,
-                &self.duplicates,
-            ),
+        let matches = match mode {
+            Mode::Files => {
+                let count = self.files.recent.len() + self.files.project.len();
+                if query.is_empty() || count < BACKGROUND_FROM {
+                    rank(
+                        query,
+                        &self.files.recent,
+                        &self.files.project,
+                        &self.duplicates,
+                    )
+                } else {
+                    // The matches shown stay until the new ones are in.
+                    self.rank_in_background(query.to_owned(), generation, cx);
+                    self.found = None;
+                    self.path_entries.clear();
+                    cx.notify();
+                    return;
+                }
+            }
             Mode::Commands => {
+                let prepared = fuzzy::Query::new(query);
                 let scored = self
                     .commands
                     .iter()
                     .enumerate()
                     .filter_map(|(index, (command, _))| {
-                        fuzzy::score(query, command.title())
+                        prepared
+                            .score(command.title())
                             .map(|(score, positions)| (score, index, positions))
                     })
                     .collect();
                 ordered(query, scored)
             }
-            Mode::Path | Mode::Line => Vec::new(),
-        };
-        self.found = if mode == Mode::Path {
-            file_at(query)
-        } else {
-            None
-        };
-        if mode == Mode::Path {
-            self.path_entries = if self.found.is_some() {
-                Vec::new()
-            } else {
-                let (dir, partial, typed) = path_split(query);
-                path_entries(&dir, &partial)
-                    .into_iter()
-                    .map(|(path, marks)| {
-                        let name = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let is_dir = path.is_dir();
-                        let done = if is_dir {
-                            format!("{typed}/{name}/")
-                        } else {
-                            format!("{typed}/{name}")
-                        };
-                        (path, marks, done, is_dir)
-                    })
+            Mode::Path => {
+                self.found = file_at(query);
+                self.path_entries = if self.found.is_some() {
+                    Vec::new()
+                } else {
+                    self.complete_path(query)
+                };
+                (0..self.path_entries.len())
+                    .map(|index| (index, Vec::new()))
                     .collect()
-            };
-            self.matches = self
-                .path_entries
-                .iter()
-                .enumerate()
-                .map(|(index, _)| (index, Vec::new()))
-                .collect();
-        } else {
+            }
+            Mode::Line => Vec::new(),
+        };
+        if mode != Mode::Path {
+            self.found = None;
             self.path_entries.clear();
         }
+        self.apply(generation, matches, cx);
+    }
+
+    /// Scores the files against `query` off the main thread, the result applied only if
+    /// nothing was typed meanwhile.
+    fn rank_in_background(&mut self, query: String, generation: u64, cx: &mut Context<Self>) {
+        let recent = self.files.recent.clone();
+        let project = Arc::clone(&self.files.project);
+        let duplicates = self.duplicates.clone();
+        let current = Arc::clone(&self.generation);
+        let ranked = cx.background_spawn(async move {
+            rank_unless(&query, &recent, &project, &duplicates, &|| {
+                current.load(atomic::Ordering::Relaxed) != generation
+            })
+        });
+        self.ranking = Some(cx.spawn(async move |this, cx| {
+            if let Some(matches) = ranked.await {
+                let _ = this.update(cx, |this, cx| this.apply(generation, matches, cx));
+            }
+        }));
+    }
+
+    /// What the list says when it has no rows.
+    fn no_rows(&self, mode: Mode, query: &str) -> &'static str {
+        match mode {
+            Mode::Path => "Nothing at this path",
+            Mode::Files if !self.files.folder => {
+                "Open a folder to search its files, or type a path like ~/.zshrc"
+            }
+            Mode::Files if self.files.listing && self.files.project.is_empty() => {
+                "Listing the folder's files…"
+            }
+            Mode::Files if self.is_ranking() => "Searching…",
+            Mode::Files if query.is_empty() => "No files in this folder",
+            Mode::Files => "No matching files",
+            Mode::Commands => "No matching commands",
+            Mode::Line => "Type a line number",
+        }
+    }
+
+    /// Whether the matches shown are for an older query, the new ones being ranked.
+    fn is_ranking(&self) -> bool {
+        self.ranked != self.generation.load(atomic::Ordering::Relaxed)
+    }
+
+    /// Shows `matches`, made for `generation`, from the top; dropped if the query or the
+    /// files changed since.
+    fn apply(
+        &mut self,
+        generation: u64,
+        matches: Vec<(usize, Vec<usize>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation.load(atomic::Ordering::Relaxed) {
+            return;
+        }
+        self.matches = matches;
+        self.ranked = generation;
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
+    }
+
+    /// The entries completing a typed path, its folder read only when it changed.
+    fn complete_path(&mut self, query: &str) -> Vec<(PathBuf, Vec<usize>, String, bool)> {
+        let (dir, partial, typed) = path_split(query);
+        if self
+            .folder_listing
+            .as_ref()
+            .is_none_or(|(listed, _)| *listed != dir)
+        {
+            let entries = list_dir(&dir);
+            self.folder_listing = Some((dir, entries));
+        }
+        let Some((_, listed)) = &self.folder_listing else {
+            return Vec::new();
+        };
+        match_entries(listed, &partial)
+            .into_iter()
+            .map(|(entry, marks)| {
+                let done = if entry.is_dir {
+                    format!("{typed}/{}/", entry.name)
+                } else {
+                    format!("{typed}/{}", entry.name)
+                };
+                (entry.path.clone(), marks, done, entry.is_dir)
+            })
+            .collect()
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -403,7 +530,22 @@ impl Picker {
     fn confirm(&mut self, cx: &mut Context<Self>) {
         let text = self.query.read(cx).text().to_owned();
         let (mode, query) = mode_of(&text);
+        if mode == Mode::Files && self.is_ranking() {
+            let current = self.generation.load(atomic::Ordering::Relaxed);
+            // Enter before the ranking is in: rank now, so it opens the best match for
+            // what was typed, not for the query before.
+            let matches = rank(
+                query,
+                &self.files.recent,
+                &self.files.project,
+                &self.duplicates,
+            );
+            self.ranking = None;
+            self.apply(current, matches, cx);
+        }
         let chosen = match mode {
+            // With no file open there is no line to go to.
+            Mode::Line if self.lines == 0 => None,
             Mode::Line => {
                 parse_line(query).map(|(line, column)| PickerEvent::GoToLine(line, column))
             }
@@ -577,6 +719,17 @@ fn rank(
     project: &[PathBuf],
     duplicates: &[usize],
 ) -> Vec<(usize, Vec<usize>)> {
+    rank_unless(query, recent, project, duplicates, &|| false).unwrap_or_default()
+}
+
+/// As [`rank`], giving up (`None`) as soon as `stale` says the query has changed.
+fn rank_unless(
+    query: &str,
+    recent: &[PathBuf],
+    project: &[PathBuf],
+    duplicates: &[usize],
+    stale: &dyn Fn() -> bool,
+) -> Option<Vec<(usize, Vec<usize>)>> {
     let from = recent.len();
     let candidates = recent
         .iter()
@@ -589,19 +742,41 @@ fn rank(
                 .filter(|(index, _)| duplicates.binary_search(index).is_err())
                 .map(|(index, path)| (from + index, path, 0)),
         );
-    let scored = candidates
-        .filter_map(|(index, path, bonus)| {
-            let (score, positions) = fuzzy::score(query, &path.to_string_lossy())?;
-            Some((score + bonus, index, positions))
-        })
-        .collect();
-    ordered(query, scored)
+    let prepared = fuzzy::Query::new(query);
+    if prepared.is_empty() {
+        // Everything matches alike: the first ones, in order.
+        return Some(
+            candidates
+                .take(SHOWN_LIMIT)
+                .map(|(index, _, _)| (index, Vec::new()))
+                .collect(),
+        );
+    }
+    let mut scored = Vec::new();
+    for (count, (index, path, bonus)) in candidates.enumerate() {
+        if count % CANCEL_EVERY == 0 && stale() {
+            return None;
+        }
+        if let Some((score, positions)) = prepared.score(&path.to_string_lossy()) {
+            scored.push((score + bonus, index, positions));
+        }
+    }
+    Some(ordered(query, scored))
 }
 
-/// Matches best first, ties in their order; with nothing typed, all in their order.
+/// Matches best first, ties in their order; with nothing typed, all in their order. Only
+/// the shown are sorted: the rest are cut off unsorted first.
 fn ordered(query: &str, mut scored: Vec<(i64, usize, Vec<usize>)>) -> Vec<(usize, Vec<usize>)> {
     if !query.is_empty() {
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let best_first = |a: &(i64, usize, Vec<usize>), b: &(i64, usize, Vec<usize>)| -> Ordering {
+            b.0.cmp(&a.0).then(a.1.cmp(&b.1))
+        };
+        if scored.len() > SHOWN_LIMIT {
+            scored.select_nth_unstable_by(SHOWN_LIMIT - 1, best_first);
+            scored.truncate(SHOWN_LIMIT);
+        }
+        // Indices are unique, so the unstable sort is still deterministic.
+        scored.sort_unstable_by(best_first);
     }
     scored.truncate(SHOWN_LIMIT);
     scored
@@ -638,9 +813,10 @@ impl Render for Picker {
         let rows = self.rows(mode);
         let list: AnyElement = if mode == Mode::Line {
             let hint = match parse_line(query) {
+                _ if self.lines == 0 => "Open a file to go to a line".to_owned(),
                 Some((line, Some(column))) => format!("Go to line {line}, column {column}"),
                 Some((line, None)) => format!("Go to line {line}"),
-                None => format!("Type a line number between 1 and {}", self.lines.max(1)),
+                None => format!("Type a line number between 1 and {}", self.lines),
             };
             div()
                 .px_3()
@@ -653,19 +829,7 @@ impl Render for Picker {
                 .px_3()
                 .py_2()
                 .text_color(colors.muted)
-                .child(match mode {
-                    Mode::Path => "Nothing at this path",
-                    Mode::Files if !self.files.folder => {
-                        "Open a folder to search its files, or type a path like ~/.zshrc"
-                    }
-                    Mode::Files if self.files.listing && self.files.project.is_empty() => {
-                        "Listing the folder's files…"
-                    }
-                    Mode::Files if query.is_empty() => "No files in this folder",
-                    Mode::Files => "No matching files",
-                    Mode::Commands => "No matching commands",
-                    Mode::Line => "Type a line number",
-                })
+                .child(self.no_rows(mode, query))
                 .into_any_element()
         } else {
             let selected = self.selected;
@@ -815,7 +979,181 @@ fn piece(text: String, matched: bool, base: Hsla, colors: Colors) -> AnyElement 
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui::{TestAppContext, VisualTestContext};
+
     use super::*;
+
+    fn path_entries(dir: &Path, partial: &str) -> Vec<(PathBuf, Vec<usize>)> {
+        match_entries(&list_dir(dir), partial)
+            .into_iter()
+            .map(|(entry, marks)| (entry.path.clone(), marks))
+            .collect()
+    }
+
+    /// A box opened with `prefix` over `project`, a file of `lines` lines in front (none
+    /// with 0), and the events it sends.
+    fn picker<'a>(
+        prefix: &str,
+        project: Vec<PathBuf>,
+        lines: usize,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Picker>,
+        Rc<RefCell<Vec<PickerEvent>>>,
+        &'a mut VisualTestContext,
+    ) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let files = Files {
+            project: Arc::new(project),
+            recent: Vec::new(),
+            listing: false,
+            folder: true,
+        };
+        let prefix = prefix.to_owned();
+        let (picker, cx) =
+            cx.add_window_view(|window, cx| Picker::new(&prefix, files, &[], lines, window, cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&events);
+        cx.update(|_, cx| {
+            cx.subscribe(&picker, move |_, event: &PickerEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        (picker, events, cx)
+    }
+
+    fn type_query(picker: &Entity<Picker>, text: &str, cx: &mut VisualTestContext) {
+        picker.update(cx, |picker, cx| {
+            picker
+                .query
+                .update(cx, |field, cx| field.type_text(text, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn the_last_query_should_win(cx: &mut TestAppContext) {
+        // Enough files to be ranked off the main thread.
+        let project: Vec<PathBuf> = (0..BACKGROUND_FROM)
+            .map(|at| {
+                PathBuf::from(format!(
+                    "src/{}{at}.rs",
+                    if at % 2 == 0 { "alpha" } else { "beta" }
+                ))
+            })
+            .collect();
+        let (picker, events, cx) = picker("", project.clone(), 1, cx);
+        // Two keys before either ranking is in: only the second's results show.
+        type_query(&picker, "alpha", cx);
+        type_query(&picker, "beta", cx);
+        cx.run_until_parked();
+        let expected = rank("beta", &[], &project, &[]);
+        let (matches, generation) = picker.read_with(cx, |picker, _| {
+            (
+                picker.matches.clone(),
+                picker.generation.load(atomic::Ordering::Relaxed),
+            )
+        });
+        assert_eq!(matches, expected);
+        assert_ne!(matches.len(), 0);
+        // A ranking finishing late, for an older query, is dropped.
+        picker.update(cx, |picker, cx| {
+            picker.apply(generation - 1, vec![(0, Vec::new())], cx);
+        });
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.matches.clone()),
+            expected
+        );
+        // Enter before the ranking is in opens the best match for what was typed.
+        type_query(&picker, "alpha42.rs", cx);
+        picker.update(cx, Picker::confirm);
+        assert_eq!(
+            events.borrow().as_slice(),
+            [PickerEvent::Open(PathBuf::from("src/alpha42.rs"))]
+        );
+    }
+
+    #[gpui::test]
+    fn go_to_line_should_do_nothing_with_no_file_open(cx: &mut TestAppContext) {
+        let (picker, events, cx) = picker(":", Vec::new(), 0, cx);
+        type_query(&picker, ":12", cx);
+        picker.update(cx, Picker::confirm);
+        assert!(events.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn path_mode_should_read_a_folder_once_while_typing_in_it(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("kiled-path-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("one.txt"), "").unwrap();
+        let typed = dir.to_string_lossy().into_owned();
+        let (picker, _, cx) = picker("", Vec::new(), 1, cx);
+        let names = |picker: &Entity<Picker>, cx: &mut VisualTestContext| -> Vec<String> {
+            picker.read_with(cx, |picker, _| {
+                picker
+                    .path_entries
+                    .iter()
+                    .map(|(_, _, done, _)| {
+                        done.rsplit('/')
+                            .find(|part| !part.is_empty())
+                            .unwrap_or_default()
+                            .to_owned()
+                    })
+                    .collect()
+            })
+        };
+        type_query(&picker, &format!("{typed}/"), cx);
+        let first = names(&picker, cx);
+        // A file made meanwhile shows only once the folder is typed anew.
+        std::fs::write(dir.join("two.txt"), "").unwrap();
+        type_query(&picker, &format!("{typed}/txt"), cx);
+        let same_folder = names(&picker, cx);
+        type_query(&picker, &format!("{typed}/sub/"), cx);
+        type_query(&picker, &format!("{typed}/txt"), cx);
+        let read_again = names(&picker, cx);
+        let kinds = picker.read_with(cx, |picker, _| {
+            picker
+                .path_entries
+                .iter()
+                .map(|(_, _, _, is_dir)| *is_dir)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            (first, same_folder, read_again, kinds),
+            (
+                vec!["one.txt".to_owned(), "sub".to_owned()],
+                vec!["one.txt".to_owned()],
+                vec!["one.txt".to_owned(), "two.txt".to_owned()],
+                vec![false, false]
+            )
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_the_shown_matches_should_need_sorting() {
+        // More matches than shown, scores repeating: the cut keeps the best, in order,
+        // ties by index, as a full sort would.
+        let scored: Vec<(i64, usize, Vec<usize>)> = (0..1_000)
+            .map(|index| (i64::try_from(index * 7 % 13).unwrap(), index, Vec::new()))
+            .collect();
+        let mut sorted = scored.clone();
+        sorted.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let expected: Vec<usize> = sorted
+            .iter()
+            .take(SHOWN_LIMIT)
+            .map(|(_, index, _)| *index)
+            .collect();
+        let got: Vec<usize> = ordered("q", scored)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(got, expected);
+    }
 
     #[test]
     fn recent_files_should_come_first_and_only_once() {
