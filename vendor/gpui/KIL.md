@@ -36,20 +36,33 @@ a restart, or `osascript -e 'quit app "Kiled"'` ended the app at once: an editor
 changes were lost without a prompt, which only its own Quit menu showed.
 
 Now the app delegate answers it. `App::on_should_quit` registers a callback that runs on every
-quit, the app's own `App::quit` included. It returns `true` to quit now (`NSTerminateNow`);
+quit the system asks for. It returns `true` to quit now (`NSTerminateNow`);
 `false` puts the quit on hold (`NSTerminateLater`), and the app must then call `App::quit`, which
 replies YES, or `App::cancel_quit`, which replies NO. Both replies are sent from a later turn of
 the run loop, so neither runs while the app state is borrowed, and a reply queued from inside
 the callback still comes after the hold. While a quit is on hold, another request is refused
 (`NSTerminateCancel`) without asking again, so the held one gets exactly one reply. An app that never calls `on_should_quit` quits as before.
 
+The app's own `App::quit` is not asked about: when no system quit is on hold, it marks its
+`terminate:` as the app's, and the delegate answers `NSTerminateNow` without the callback. The
+app has decided already, and holding would hang it: `quit` sends `terminate:` from a block on
+the main dispatch queue, which is serial, so while AppKit waited in its nested run loop no other
+main-queue block (the prompt, the reply) could run.
+
+On the test platform, `quit` and `cancel_quit` are counted, and `App::quit_calls` (test-support
+only) returns the counts, so a test can check that a held quit gets exactly one answer.
+
 Every changed place is marked `Modified for Kil`:
 
 - `src/platform.rs`: `Platform::on_should_terminate` and `cancel_quit`, which do nothing by
-  default, so the Linux, Windows and test platforms are unchanged.
-- `src/app.rs`: `App::on_should_quit` and `App::cancel_quit`.
+  default, so the Linux and Windows platforms are unchanged; `Platform::quit_calls`
+  (test-support).
+- `src/app.rs`: `App::on_should_quit`, `App::cancel_quit`, and (test-support) `App::quit_calls`
+  with its `QuitCalls`.
 - `src/platform/mac/platform.rs`: the delegate's `applicationShouldTerminate:`, the held-quit
-  flag, and `quit` replying to a held quit instead of asking for a new one.
+  flag, the app's-own-quit flag, and `quit` replying to a held quit instead of asking for a new
+  one.
+- `src/platform/test/platform.rs`: `quit` and `cancel_quit` count their calls.
 
 To check it by hand: make a tab dirty, then quit from the Dock's menu: the save prompt shows;
 Cancel keeps the app running, and quitting again prompts again. Don't Save quits. Do the same

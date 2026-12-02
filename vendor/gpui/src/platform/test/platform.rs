@@ -33,6 +33,8 @@ pub(crate) struct TestPlatform {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     current_primary_item: Mutex<Option<ClipboardItem>>,
     pub(crate) prompts: RefCell<TestPrompts>,
+    // Modified for Kil: see `Platform::quit_calls`.
+    quit_calls: RefCell<crate::QuitCalls>,
     screen_capture_sources: RefCell<Vec<TestScreenCaptureSource>>,
     pub opened_url: RefCell<Option<String>>,
     pub text_system: Arc<dyn PlatformTextSystem>,
@@ -108,6 +110,7 @@ impl TestPlatform {
             background_executor: executor,
             foreground_executor,
             prompts: Default::default(),
+            quit_calls: Default::default(),
             screen_capture_sources: Default::default(),
             active_cursor: Default::default(),
             active_display: Rc::new(TestDisplay::new()),
@@ -248,7 +251,18 @@ impl Platform for TestPlatform {
         unimplemented!()
     }
 
-    fn quit(&self) {}
+    // Modified for Kil: counted, see `Platform::quit_calls`.
+    fn quit(&self) {
+        self.quit_calls.borrow_mut().quit += 1;
+    }
+
+    fn cancel_quit(&self) {
+        self.quit_calls.borrow_mut().cancel += 1;
+    }
+
+    fn quit_calls(&self) -> crate::QuitCalls {
+        *self.quit_calls.borrow()
+    }
 
     fn restart(&self, _: Option<PathBuf>) {
         //

@@ -170,19 +170,22 @@ impl Store {
     ///
     /// # Errors
     /// If the file exists but can't be read or parsed; the message says which. One that
-    /// can't be parsed is moved aside to `session.toml.bak` first, so the new session
-    /// doesn't overwrite it and it can still be looked at.
+    /// can't be parsed is moved aside to `session.toml.bak` first (`session.toml.2.bak` and
+    /// on when that is taken, so a later corrupt file doesn't replace an earlier one), so
+    /// the new session doesn't overwrite it and it can still be looked at.
     pub fn load(&self) -> Result<Option<Session>, String> {
         match fs::read_to_string(&self.file) {
             Ok(text) => toml::from_str(&text).map(Some).map_err(|err| {
-                let backup = self.file.with_extension("toml.bak");
-                match fs::rename(&self.file, &backup) {
-                    Ok(()) => format!(
+                let moved = self
+                    .free_backup()
+                    .and_then(|backup| fs::rename(&self.file, &backup).ok().map(|()| backup));
+                match moved {
+                    Some(backup) => format!(
                         "Can't restore the last session from {}: {err}. Kiled will start a new session; the old file was kept as {}.",
                         self.file.display(),
                         backup.display()
                     ),
-                    Err(_) => format!(
+                    None => format!(
                         "Can't restore the last session from {}: {err}. Kiled will start a new session.",
                         self.file.display()
                     ),
@@ -194,6 +197,17 @@ impl Store {
                 self.file.display()
             )),
         }
+    }
+
+    /// The first of `session.toml.bak`, `session.toml.2.bak`, … that doesn't exist yet;
+    /// `None` once a hundred are taken.
+    fn free_backup(&self) -> Option<PathBuf> {
+        (1..=100)
+            .map(|n| match n {
+                1 => self.file.with_extension("toml.bak"),
+                n => self.file.with_extension(format!("toml.{n}.bak")),
+            })
+            .find(|path| !path.exists())
     }
 
     /// Replaces the saved session; unchanged text isn't written again.
@@ -319,6 +333,24 @@ mod tests {
                 fs::read_to_string(dir.join("session.toml.bak")).unwrap()
             ),
             (true, false, "files = [".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_second_corrupt_session_should_not_replace_the_first_bak() {
+        let dir = scratch("corrupt-twice");
+        let store = Store::at(&dir);
+        fs::write(dir.join("session.toml"), "first = [").unwrap();
+        let _ = store.load();
+        fs::write(dir.join("session.toml"), "second = [").unwrap();
+        let loaded = store.load();
+        assert_eq!(
+            (
+                loaded.is_err(),
+                fs::read_to_string(dir.join("session.toml.bak")).unwrap(),
+                fs::read_to_string(dir.join("session.toml.2.bak")).unwrap()
+            ),
+            (true, "first = [".to_owned(), "second = [".to_owned())
         );
     }
 

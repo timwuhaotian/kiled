@@ -1003,10 +1003,25 @@ impl Workspace {
         false
     }
 
-    /// Quits once unsaved changes are saved or given up; with `reopen`, the new Kiled opens
-    /// once this one is gone (Restart to Update). A cancelled prompt changes nothing, and
-    /// tells a held system quit (`should_quit`) not to go ahead.
+    /// Quit (the menu, Cmd-Q, Restart to Update): quits once unsaved changes are saved or
+    /// given up; with `reopen`, the new Kiled opens once this one is gone. A cancelled prompt
+    /// changes nothing. While a prompt is up it does nothing: that prompt may be holding a
+    /// system quit (a logout), and turning this Quit away the usual way would answer it no.
     fn quit(&mut self, reopen: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unsaved == Unsaved::Asking {
+            return;
+        }
+        self.quit_or(reopen, window, cx, |_, _, _| {});
+    }
+
+    /// The Quit flow: `cx.quit()` once unsaved changes are dealt with, else `on_cancel`.
+    fn quit_or(
+        &mut self,
+        reopen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_cancel: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let editors = self.editors.clone();
         self.confirm_unsaved_or(
             editors,
@@ -1019,13 +1034,14 @@ impl Workspace {
                 }
                 cx.quit();
             },
-            |_, _, cx| cx.cancel_quit(),
+            on_cancel,
         );
     }
 
     /// The system asks to quit (Dock, logout, `osascript`): yes at once when nothing is
     /// unsaved; otherwise the Quit flow runs, and its answer (`cx.quit()` or
-    /// `cx.cancel_quit()`) ends the held quit.
+    /// `cx.cancel_quit()`) ends the held quit. With another prompt up, the answer is no at
+    /// once (`cx.cancel_quit()`), not a second prompt.
     fn should_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.unsaved == Unsaved::Departed {
             return true;
@@ -1042,7 +1058,7 @@ impl Workspace {
         // Quit from the Dock leaves Kiled in the background, where the prompt can't be seen.
         cx.activate(true);
         window.activate_window();
-        self.quit(false, window, cx);
+        self.quit_or(false, window, cx, |_, _, cx| cx.cancel_quit());
         false
     }
 
@@ -2769,7 +2785,7 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{QuitCalls, TestAppContext, VisualTestContext};
 
     use super::*;
 
@@ -3569,9 +3585,18 @@ mod tests {
                     .map(|editor| editor.read(cx).is_dirty()),
             )
         });
+        // The held quit is answered no, exactly once.
+        let calls = cx.cx.update(|cx| cx.quit_calls());
         assert_eq!(
-            (now, asked, unsaved, dirty, cx.windows().len()),
-            (false, true, Unsaved::Idle, Some(true), 1)
+            (now, asked, unsaved, dirty, cx.windows().len(), calls),
+            (
+                false,
+                true,
+                Unsaved::Idle,
+                Some(true),
+                1,
+                QuitCalls { quit: 0, cancel: 1 }
+            )
         );
     }
 
@@ -3584,13 +3609,16 @@ mod tests {
         cx.simulate_prompt_answer("Don't Save");
         cx.run_until_parked();
         let confirmed = workspace.read_with(cx, |this, _| this.unsaved == Unsaved::Departed);
-        // The Quit flow's `cx.quit()` asks again, and now the answer is yes.
+        // The held quit is answered yes, exactly once.
+        let calls = cx.cx.update(|cx| cx.quit_calls());
+        // A system quit after that is let through without asking.
         let again = cx.cx.update(should_quit);
         let session = store.load().unwrap().unwrap();
         assert_eq!(
             (
                 first,
                 confirmed,
+                calls,
                 again,
                 session.active_path,
                 std::fs::read_to_string(dir.join("notes.txt")).unwrap()
@@ -3598,6 +3626,7 @@ mod tests {
             (
                 false,
                 true,
+                QuitCalls { quit: 1, cancel: 0 },
                 true,
                 Some(dir.join("notes.txt")),
                 "hello\n".to_owned()
@@ -3612,10 +3641,49 @@ mod tests {
         cx.simulate_input("x");
         cx.simulate_keystrokes("cmd-w");
         let now = cx.cx.update(should_quit);
+        cx.run_until_parked();
+        // The system quit is answered no at once; the close prompt stays the only one.
+        let refused = cx.cx.update(|cx| cx.quit_calls());
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
         let open = workspace.read_with(cx, |this, _| this.editors.len());
-        assert_eq!((now, cx.has_pending_prompt(), open), (false, false, 1));
+        let calls = cx.cx.update(|cx| cx.quit_calls());
+        assert_eq!(
+            (now, refused, cx.has_pending_prompt(), open, calls),
+            (
+                false,
+                QuitCalls { quit: 0, cancel: 1 },
+                false,
+                1,
+                QuitCalls { quit: 0, cancel: 1 }
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn cmd_q_while_a_system_quit_is_held_should_leave_it_held(cx: &mut TestAppContext) {
+        let dir = scratch("quit-held-cmd-q");
+        let (_, cx, _) = workspace_with_store(&dir, cx);
+        cx.simulate_input("x");
+        let now = cx.cx.update(should_quit);
+        cx.run_until_parked();
+        cx.dispatch_action(crate::Quit);
+        cx.run_until_parked();
+        // The logout's prompt is still the one up, and nothing has answered it.
+        let held = cx.cx.update(|cx| cx.quit_calls());
+        let asked = cx.has_pending_prompt();
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        let calls = cx.cx.update(|cx| cx.quit_calls());
+        assert_eq!(
+            (now, held, asked, calls),
+            (
+                false,
+                QuitCalls::default(),
+                true,
+                QuitCalls { quit: 1, cancel: 0 }
+            )
+        );
     }
 
     #[gpui::test]

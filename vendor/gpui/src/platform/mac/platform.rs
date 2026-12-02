@@ -76,6 +76,11 @@ const NS_TERMINATE_LATER: NSUInteger = 2;
 // for `replyToApplicationShouldTerminate:`. There is one `NSApplication`, and it is only
 // touched on the main thread; an atomic just keeps this a plain static.
 static TERMINATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Modified for Kil: our own `quit` is sending `terminate:`. That runs inside a main-queue block,
+// and the main queue is serial: were the quit held, AppKit would wait in a nested run loop that
+// no main-queue block (the app's prompt, its reply) could reach, and the app would hang. So the
+// app's own quit is answered `NSTerminateNow` without asking: it has decided already.
+static TERMINATE_BY_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static mut APP_CLASS: *const Class = ptr::null();
 static mut APP_DELEGATE_CLASS: *const Class = ptr::null();
 
@@ -536,11 +541,16 @@ impl Platform for MacPlatform {
             unsafe {
                 let app = NSApplication::sharedApplication(nil);
                 // Modified for Kil: a system quit on hold goes ahead; asking for a new one
-                // instead would be answered `NSTerminateLater` and never end.
+                // instead would be answered `NSTerminateLater` and never end. Otherwise the
+                // quit is ours, and `should_terminate` lets it through (`TERMINATE_BY_APP`).
                 if TERMINATE_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     let _: () = msg_send![app, replyToApplicationShouldTerminate: YES];
                 } else {
+                    TERMINATE_BY_APP.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _: () = msg_send![app, terminate: nil];
+                    // Still running: something refused the quit, and the next one is
+                    // the system's again.
+                    TERMINATE_BY_APP.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
             }
         }
@@ -1478,14 +1488,18 @@ extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {
 }
 
 // Modified for Kil: every quit, ours (`Platform::quit`'s `terminate:`) or the system's (Dock,
-// logout, `osascript`), passes here. The app's callback says whether to quit now; if not, the
-// quit is held (`NSTerminateLater`) until the app calls `quit` (reply YES) or `cancel_quit`
-// (reply NO). The flag is set before the callback runs, so a reply the callback itself queues
-// finds it. A request while one is held is refused, not held too: each held request then gets
-// exactly one reply, and the app is asked once.
+// logout, `osascript`), passes here. Ours goes ahead at once (see `TERMINATE_BY_APP`). For the
+// system's, the app's callback says whether to quit now; if not, the quit is held
+// (`NSTerminateLater`) until the app calls `quit` (reply YES) or `cancel_quit` (reply NO). The
+// flag is set before the callback runs, so a reply the callback itself queues finds it. A
+// request while one is held is refused, not held too: each held request then gets exactly one
+// reply, and the app is asked once.
 extern "C" fn should_terminate(this: &mut Object, _: Sel, _: id) -> NSUInteger {
     use std::sync::atomic::Ordering::SeqCst;
 
+    if TERMINATE_BY_APP.swap(false, SeqCst) {
+        return NS_TERMINATE_NOW;
+    }
     if TERMINATE_PENDING.load(SeqCst) {
         return NS_TERMINATE_CANCEL;
     }

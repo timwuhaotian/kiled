@@ -226,7 +226,8 @@ fn on_active_window(cx: &mut App, action: fn(&Window)) {
 /// Files and folders named on the command line (all but the program's name), made
 /// absolute. macOS's `-Key value` pairs (`-ApplePersistenceIgnoreState YES`, Xcode's
 /// `-NSDocumentRevisionsDebugMode YES`) are skipped with their value, and Finder's old
-/// `-psn_…` alone; after `--` everything is a path, so a file named `-x` can be opened.
+/// `-psn_…` alone. Those keys start with a capital letter; any other `-name` is a file
+/// (`kiled -notes.md main.rs` opens both), and after `--` everything is a path.
 fn argument_paths(args: impl IntoIterator<Item = OsString>, cwd: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut args = args.into_iter();
@@ -235,7 +236,11 @@ fn argument_paths(args: impl IntoIterator<Item = OsString>, cwd: &Path) -> Vec<P
             "--" => paths.extend(args.by_ref().map(PathBuf::from)),
             // A flag of its own, with no value after it.
             flag if flag.starts_with("-psn_") || flag.starts_with("--") => {}
-            flag if flag.starts_with('-') => {
+            // A user-defaults key, which takes the next argument as its value.
+            flag if flag
+                .strip_prefix('-')
+                .is_some_and(|key| key.starts_with(|c: char| c.is_ascii_uppercase())) =>
+            {
                 args.next();
             }
             _ => paths.push(PathBuf::from(&arg)),
@@ -422,6 +427,23 @@ mod tests {
                 cwd
             ),
             vec![cwd.join("a.rs"), cwd.join("b.rs")]
+        );
+    }
+
+    #[test]
+    fn argument_paths_should_open_a_file_named_like_a_lowercase_flag() {
+        let cwd = Path::new("/nonexistent-kiled-cwd");
+        assert_eq!(
+            argument_paths(
+                args(&[
+                    "-notes.md",
+                    "main.rs",
+                    "-NSDocumentRevisionsDebugMode",
+                    "YES"
+                ]),
+                cwd
+            ),
+            vec![cwd.join("-notes.md"), cwd.join("main.rs")]
         );
     }
 

@@ -756,6 +756,10 @@ impl App {
     /// returning `false` puts the quit on hold, and the app must end it with exactly one
     /// [`App::quit`] (go ahead) or [`App::cancel_quit`] (stay running): until then macOS
     /// waits, and a further request is refused without asking. Only macOS asks.
+    ///
+    /// [`App::quit`] itself is not asked about: the app has decided already, and holding a
+    /// quit it started would wait inside the main queue, where the prompt and its reply
+    /// could never run.
     pub fn on_should_quit(&self, mut callback: impl FnMut(&mut App) -> bool + 'static) {
         let app = self.this.clone();
         self.platform.on_should_terminate(Box::new(move || {
@@ -776,6 +780,13 @@ impl App {
     /// running. Does nothing when no quit is on hold.
     pub fn cancel_quit(&self) {
         self.platform.cancel_quit();
+    }
+
+    // Modified for Kil: see `QuitCalls`.
+    /// How often [`App::quit`] and [`App::cancel_quit`] were called (test platform only).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn quit_calls(&self) -> QuitCalls {
+        self.platform.quit_calls()
     }
 
     /// Schedules all windows in the application to be redrawn. This can be called
@@ -2447,6 +2458,18 @@ impl<'a, T> Drop for GpuiBorrow<'a, T> {
         self.app.entities.end_lease(lease);
         self.app.finish_update();
     }
+}
+
+// Modified for Kil: lets tests see that a held quit (`App::on_should_quit`) gets its answer;
+// the test platform's `quit` and `cancel_quit` otherwise do nothing visible.
+/// How often [`App::quit`] and [`App::cancel_quit`] were called, as the test platform counts.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuitCalls {
+    /// Calls to [`App::quit`].
+    pub quit: usize,
+    /// Calls to [`App::cancel_quit`].
+    pub cancel: usize,
 }
 
 #[cfg(test)]

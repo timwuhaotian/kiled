@@ -232,11 +232,18 @@ pub(crate) trait Platform: 'static {
     fn on_reopen(&self, callback: Box<dyn FnMut()>);
 
     // Modified for Kil: a quit the system asks for (Dock, logout, `osascript`) goes through the
-    // app first. The callback returns whether to quit now; if it returns false, the quit waits
-    // until the app calls `quit` (go ahead) or `cancel_quit` (stay). Only macOS asks, so the
-    // other platforms keep these no-ops.
+    // app first; the app's own `quit` doesn't. The callback returns whether to quit now; if it
+    // returns false, the quit waits until the app calls `quit` (go ahead) or `cancel_quit`
+    // (stay). Only macOS asks, so the other platforms keep these no-ops.
     fn on_should_terminate(&self, _callback: Box<dyn FnMut() -> bool>) {}
     fn cancel_quit(&self) {}
+
+    // Modified for Kil: how often `quit` and `cancel_quit` were called, so tests can check
+    // that a held quit gets its answer. Only the test platform counts.
+    #[cfg(any(test, feature = "test-support"))]
+    fn quit_calls(&self) -> crate::QuitCalls {
+        crate::QuitCalls::default()
+    }
 
     fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap);
     fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
