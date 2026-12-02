@@ -85,9 +85,13 @@ pub struct Session {
     pub folder: Option<PathBuf>,
     #[serde(default)]
     pub files: Vec<SavedFile>,
-    /// Index of the active file.
+    /// Index of the active file; read only from sessions written before `active_path`.
     #[serde(default)]
     pub active: usize,
+    /// The active file. Its index alone pointed at the wrong file once a file before it was
+    /// gone at the next launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_path: Option<PathBuf>,
     #[serde(default = "shown")]
     pub sidebar: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +100,49 @@ pub struct Session {
 
 fn shown() -> bool {
     true
+}
+
+/// What of a saved session can be reopened.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    pub folder: Option<PathBuf>,
+    pub files: Vec<SavedFile>,
+    /// Index into `files`.
+    pub active: usize,
+    /// The folder and files that are gone, for a notice.
+    pub missing: Vec<PathBuf>,
+}
+
+impl Session {
+    /// The folder and files still on disk. The active one is the saved active file, or the
+    /// one nearest it when it is gone (the earlier on a tie).
+    pub fn restorable(&self) -> Restored {
+        let active = self
+            .active_path
+            .as_ref()
+            .and_then(|path| self.files.iter().position(|file| &file.path == path))
+            .unwrap_or(self.active);
+        let mut restored = Restored::default();
+        match &self.folder {
+            Some(folder) if folder.is_dir() => restored.folder = Some(folder.clone()),
+            Some(folder) => restored.missing.push(folder.clone()),
+            None => {}
+        }
+        let mut nearest: Option<(usize, usize)> = None;
+        for (index, file) in self.files.iter().enumerate() {
+            if !file.path.is_file() {
+                restored.missing.push(file.path.clone());
+                continue;
+            }
+            let distance = index.abs_diff(active);
+            if nearest.is_none_or(|(best, _)| distance < best) {
+                nearest = Some((distance, restored.files.len()));
+            }
+            restored.files.push(file.clone());
+        }
+        restored.active = nearest.map_or(0, |(_, index)| index);
+        restored
+    }
 }
 
 /// Where sessions live; `None` saves nothing (tests).
@@ -122,14 +169,24 @@ impl Store {
     /// The last session, if there is a readable one.
     ///
     /// # Errors
-    /// If the file exists but can't be read or parsed; the message says which.
+    /// If the file exists but can't be read or parsed; the message says which. One that
+    /// can't be parsed is moved aside to `session.toml.bak` first, so the new session
+    /// doesn't overwrite it and it can still be looked at.
     pub fn load(&self) -> Result<Option<Session>, String> {
         match fs::read_to_string(&self.file) {
             Ok(text) => toml::from_str(&text).map(Some).map_err(|err| {
-                format!(
-                    "Can't restore the last session from {}: {err}. Kiled will start a new session.",
-                    self.file.display()
-                )
+                let backup = self.file.with_extension("toml.bak");
+                match fs::rename(&self.file, &backup) {
+                    Ok(()) => format!(
+                        "Can't restore the last session from {}: {err}. Kiled will start a new session; the old file was kept as {}.",
+                        self.file.display(),
+                        backup.display()
+                    ),
+                    Err(_) => format!(
+                        "Can't restore the last session from {}: {err}. Kiled will start a new session.",
+                        self.file.display()
+                    ),
+                }
             }),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(format!(
@@ -171,6 +228,7 @@ mod tests {
                 column: 5,
             }],
             active: 0,
+            active_path: Some(PathBuf::from("/tmp/project/src/main.rs")),
             sidebar: false,
             window: Some(SavedWindow {
                 x: 10.,
@@ -182,6 +240,86 @@ mod tests {
         };
         store.save(&session).unwrap();
         assert_eq!(store.load().unwrap(), Some(session));
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kiled-session-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn saved(path: PathBuf) -> SavedFile {
+        SavedFile {
+            path,
+            line: 1,
+            column: 1,
+        }
+    }
+
+    #[test]
+    fn restore_should_activate_saved_path_after_missing_file() {
+        let dir = scratch("restore");
+        for name in ["b.rs", "c.rs"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let session = Session {
+            folder: Some(dir.join("gone")),
+            files: ["a.rs", "b.rs", "c.rs"]
+                .map(|name| saved(dir.join(name)))
+                .to_vec(),
+            // An index alone would now point at c.rs.
+            active: 1,
+            active_path: Some(dir.join("b.rs")),
+            ..Session::default()
+        };
+        let restored = session.restorable();
+        assert_eq!(
+            (
+                restored.files[restored.active].path.clone(),
+                restored.folder,
+                restored.missing
+            ),
+            (
+                dir.join("b.rs"),
+                None,
+                vec![dir.join("gone"), dir.join("a.rs")]
+            )
+        );
+    }
+
+    #[test]
+    fn restore_should_fall_back_to_the_nearest_file_and_read_old_sessions() {
+        let dir = scratch("nearest");
+        for name in ["a.rs", "d.rs"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        // Written before `active_path`: the index is all there is, and c.rs is gone.
+        let old = format!(
+            "active = 2\nsidebar = true\n{}",
+            ["a.rs", "b.rs", "c.rs", "d.rs"]
+                .map(|name| format!("[[files]]\npath = {:?}\n", dir.join(name)))
+                .concat()
+        );
+        let session: Session = toml::from_str(&old).unwrap();
+        let restored = session.restorable();
+        assert_eq!(restored.files[restored.active].path, dir.join("d.rs"));
+    }
+
+    #[test]
+    fn a_corrupt_session_should_be_kept_as_bak() {
+        let dir = scratch("corrupt");
+        let store = Store::at(&dir);
+        fs::write(dir.join("session.toml"), "files = [").unwrap();
+        let loaded = store.load();
+        assert_eq!(
+            (
+                loaded.is_err(),
+                dir.join("session.toml").exists(),
+                fs::read_to_string(dir.join("session.toml.bak")).unwrap()
+            ),
+            (true, false, "files = [".to_owned())
+        );
     }
 
     #[test]

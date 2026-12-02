@@ -750,6 +750,34 @@ impl App {
         self.platform.quit();
     }
 
+    // Modified for Kil: lets the app ask about unsaved work when the system quits it (Dock,
+    // logout, `osascript`), not only from its own Quit command. See vendor/gpui/KIL.md.
+    /// Asks `callback` before a quit the system requests. Returning `true` quits now;
+    /// returning `false` puts the quit on hold, and the app must end it with exactly one
+    /// [`App::quit`] (go ahead) or [`App::cancel_quit`] (stay running): until then macOS
+    /// waits, and a further request is refused without asking. Only macOS asks.
+    pub fn on_should_quit(&self, mut callback: impl FnMut(&mut App) -> bool + 'static) {
+        let app = self.this.clone();
+        self.platform.on_should_terminate(Box::new(move || {
+            // The app is gone or busy (it can't be: the system asks from the run loop, and our
+            // own `quit` asks from a later turn of it); quitting is what upstream did.
+            let Some(app) = app.upgrade() else {
+                return true;
+            };
+            let Ok(mut cx) = app.try_borrow_mut() else {
+                return true;
+            };
+            cx.update(|cx| callback(cx))
+        }));
+    }
+
+    // Modified for Kil: see `on_should_quit`.
+    /// Answers a quit put on hold by [`App::on_should_quit`] with "don't": the app keeps
+    /// running. Does nothing when no quit is on hold.
+    pub fn cancel_quit(&self) {
+        self.platform.cancel_quit();
+    }
+
     /// Schedules all windows in the application to be redrawn. This can be called
     /// multiple times in an update cycle and still result in a single redraw.
     pub fn refresh_windows(&mut self) {

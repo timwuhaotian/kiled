@@ -1,8 +1,8 @@
 # gpui 0.2.2, as Kil uses it
 
 This is [gpui](https://crates.io/crates/gpui) 0.2.2 (Apache-2.0, see `LICENSE-APACHE`) from
-crates.io, with one change of Kil's (and a fix for newer Rust, below). The root `Cargo.toml` puts it in place of the published
-crate with `[patch.crates-io]`. The examples were left out, and so were their `[[example]]`
+crates.io, with Kil's changes below (and a fix for newer Rust). The root `Cargo.toml` puts it
+in place of the published crate with `[patch.crates-io]`. The examples were left out, and so were their `[[example]]`
 entries in `Cargo.toml`.
 
 ## The change: frames stop while a window has nothing to draw
@@ -28,6 +28,32 @@ Every changed place is marked `Modified for Kil`:
 - `src/window.rs`: `WindowInvalidator` wakes the platform when the window becomes dirty; the
   request-frame callback counts idle frames and pauses; `on_next_frame` and `dispatch_event`
   wake it.
+
+## The change: system quit asks first
+
+Upstream gpui never answers `applicationShouldTerminate:`, so a quit from the Dock, a logout or
+a restart, or `osascript -e 'quit app "Kiled"'` ended the app at once: an editor's unsaved
+changes were lost without a prompt, which only its own Quit menu showed.
+
+Now the app delegate answers it. `App::on_should_quit` registers a callback that runs on every
+quit, the app's own `App::quit` included. It returns `true` to quit now (`NSTerminateNow`);
+`false` puts the quit on hold (`NSTerminateLater`), and the app must then call `App::quit`, which
+replies YES, or `App::cancel_quit`, which replies NO. Both replies are sent from a later turn of
+the run loop, so neither runs while the app state is borrowed, and a reply queued from inside
+the callback still comes after the hold. While a quit is on hold, another request is refused
+(`NSTerminateCancel`) without asking again, so the held one gets exactly one reply. An app that never calls `on_should_quit` quits as before.
+
+Every changed place is marked `Modified for Kil`:
+
+- `src/platform.rs`: `Platform::on_should_terminate` and `cancel_quit`, which do nothing by
+  default, so the Linux, Windows and test platforms are unchanged.
+- `src/app.rs`: `App::on_should_quit` and `App::cancel_quit`.
+- `src/platform/mac/platform.rs`: the delegate's `applicationShouldTerminate:`, the held-quit
+  flag, and `quit` replying to a held quit instead of asking for a new one.
+
+To check it by hand: make a tab dirty, then quit from the Dock's menu: the save prompt shows;
+Cancel keeps the app running, and quitting again prompts again. Don't Save quits. Do the same
+with `osascript -e 'quit app "Kiled"'` and with Log Out (Cancel there stops the logout).
 
 Besides, `src/taffy.rs` types two float literals (`0.0_f32`, `1.0_f32`): as a path dependency
 gpui's warnings show, and Rust 1.94 warns that the untyped ones will become an error.

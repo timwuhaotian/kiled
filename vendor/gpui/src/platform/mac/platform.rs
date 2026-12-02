@@ -66,6 +66,16 @@ use util::ResultExt;
 const NSUTF8StringEncoding: NSUInteger = 4;
 
 const MAC_PLATFORM_IVAR: &str = "platform";
+
+// Modified for Kil: `NSApplicationTerminateReply` (AppKit's NSApplication.h).
+const NS_TERMINATE_CANCEL: NSUInteger = 0;
+const NS_TERMINATE_NOW: NSUInteger = 1;
+const NS_TERMINATE_LATER: NSUInteger = 2;
+
+// Modified for Kil: `applicationShouldTerminate:` answered `NSTerminateLater`, and macOS waits
+// for `replyToApplicationShouldTerminate:`. There is one `NSApplication`, and it is only
+// touched on the main thread; an atomic just keeps this a plain static.
+static TERMINATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static mut APP_CLASS: *const Class = ptr::null();
 static mut APP_DELEGATE_CLASS: *const Class = ptr::null();
 
@@ -97,6 +107,11 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(applicationWillTerminate:),
                 will_terminate as extern "C" fn(&mut Object, Sel, id),
+            );
+            // Modified for Kil: a system quit asks the app first (`Platform::on_should_terminate`).
+            decl.add_method(
+                sel!(applicationShouldTerminate:),
+                should_terminate as extern "C" fn(&mut Object, Sel, id) -> NSUInteger,
             );
             decl.add_method(
                 sel!(handleGPUIMenuItem:),
@@ -168,6 +183,8 @@ pub(crate) struct MacPlatformState {
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
     quit: Option<Box<dyn FnMut()>>,
+    // Modified for Kil: see `should_terminate`.
+    should_terminate: Option<Box<dyn FnMut() -> bool>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
@@ -209,6 +226,7 @@ impl MacPlatform {
             metadata_pasteboard_type: unsafe { ns_string("zed-metadata") },
             reopen: None,
             quit: None,
+            should_terminate: None,
             menu_command: None,
             validate_menu_command: None,
             will_open_menu: None,
@@ -517,7 +535,33 @@ impl Platform for MacPlatform {
         unsafe extern "C" fn quit(_: *mut c_void) {
             unsafe {
                 let app = NSApplication::sharedApplication(nil);
-                let _: () = msg_send![app, terminate: nil];
+                // Modified for Kil: a system quit on hold goes ahead; asking for a new one
+                // instead would be answered `NSTerminateLater` and never end.
+                if TERMINATE_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _: () = msg_send![app, replyToApplicationShouldTerminate: YES];
+                } else {
+                    let _: () = msg_send![app, terminate: nil];
+                }
+            }
+        }
+    }
+
+    // Modified for Kil: a system quit on hold is called off. Asynchronous like `quit`, so the
+    // reply always comes after `should_terminate` has answered `NSTerminateLater`, even when
+    // the app cancels from inside its callback.
+    fn cancel_quit(&self) {
+        use super::dispatcher::{dispatch_get_main_queue, dispatch_sys::dispatch_async_f};
+
+        unsafe {
+            dispatch_async_f(dispatch_get_main_queue(), ptr::null_mut(), Some(cancel));
+        }
+
+        unsafe extern "C" fn cancel(_: *mut c_void) {
+            if TERMINATE_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                unsafe {
+                    let app = NSApplication::sharedApplication(nil);
+                    let _: () = msg_send![app, replyToApplicationShouldTerminate: NO];
+                }
             }
         }
     }
@@ -877,6 +921,11 @@ impl Platform for MacPlatform {
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().reopen = Some(callback);
+    }
+
+    // Modified for Kil: see `should_terminate`.
+    fn on_should_terminate(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.0.lock().should_terminate = Some(callback);
     }
 
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
@@ -1425,6 +1474,35 @@ extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {
         drop(lock);
         callback();
         platform.0.lock().quit.get_or_insert(callback);
+    }
+}
+
+// Modified for Kil: every quit, ours (`Platform::quit`'s `terminate:`) or the system's (Dock,
+// logout, `osascript`), passes here. The app's callback says whether to quit now; if not, the
+// quit is held (`NSTerminateLater`) until the app calls `quit` (reply YES) or `cancel_quit`
+// (reply NO). The flag is set before the callback runs, so a reply the callback itself queues
+// finds it. A request while one is held is refused, not held too: each held request then gets
+// exactly one reply, and the app is asked once.
+extern "C" fn should_terminate(this: &mut Object, _: Sel, _: id) -> NSUInteger {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    if TERMINATE_PENDING.load(SeqCst) {
+        return NS_TERMINATE_CANCEL;
+    }
+    let platform = unsafe { get_mac_platform(this) };
+    let mut lock = platform.0.lock();
+    let Some(mut callback) = lock.should_terminate.take() else {
+        return NS_TERMINATE_NOW;
+    };
+    drop(lock);
+    TERMINATE_PENDING.store(true, SeqCst);
+    let now = callback();
+    platform.0.lock().should_terminate.get_or_insert(callback);
+    if now {
+        TERMINATE_PENDING.store(false, SeqCst);
+        NS_TERMINATE_NOW
+    } else {
+        NS_TERMINATE_LATER
     }
 }
 

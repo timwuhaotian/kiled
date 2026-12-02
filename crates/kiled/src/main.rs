@@ -18,11 +18,16 @@ mod update;
 mod update_window;
 mod workspace;
 
-use std::{path::PathBuf, sync::OnceLock, time::Instant};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Instant,
+};
 
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, Application, Bounds, Menu, MenuItem, OsAction, SystemMenuType, TitlebarOptions,
+    App, Application, Bounds, Menu, MenuItem, OsAction, SystemMenuType, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, prelude::*, px, size,
 };
 use kiled_core::{language, lsp::protocol};
@@ -34,7 +39,16 @@ use crate::{
 
 actions!(
     kiled,
-    [OpenSettings, OpenKeymap, Hide, HideOthers, ShowAll, Quit]
+    [
+        OpenSettings,
+        OpenKeymap,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Quit,
+        Minimize,
+        Zoom
+    ]
 );
 
 /// When `main` started, for the first frame's log line (DESIGN.md §5.4).
@@ -172,6 +186,15 @@ fn menus(cx: &App) -> Vec<Menu> {
                 MenuItem::action("Previous Editor", w::PreviousEditor),
             ],
         },
+        // Named "Window", gpui makes it the app's Windows menu, and macOS lists the open
+        // windows under these items.
+        Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Minimize", Minimize),
+                MenuItem::action("Zoom", Zoom),
+            ],
+        },
     ]
 }
 
@@ -186,15 +209,41 @@ fn register_app_actions(cx: &mut App) {
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Quit, cx| workspace::quit_app(cx));
+    cx.on_action(|_: &Minimize, cx| on_active_window(cx, Window::minimize_window));
+    cx.on_action(|_: &Zoom, cx| on_active_window(cx, Window::zoom_window));
 }
 
-/// Files and folders named on the command line, made absolute.
-fn argument_paths() -> Vec<PathBuf> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    std::env::args_os()
-        .skip(1)
-        .filter(|arg| !arg.to_string_lossy().starts_with('-'))
-        .map(|arg| cwd.join(arg))
+/// Runs `action` on the key window, whichever it is (the editor or Settings). Deferred like
+/// `workspace::quit_in_window`: a menu action is dispatched inside that window's update.
+fn on_active_window(cx: &mut App, action: fn(&Window)) {
+    cx.defer(move |cx| {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, _| action(window));
+        }
+    });
+}
+
+/// Files and folders named on the command line (all but the program's name), made
+/// absolute. macOS's `-Key value` pairs (`-ApplePersistenceIgnoreState YES`, Xcode's
+/// `-NSDocumentRevisionsDebugMode YES`) are skipped with their value, and Finder's old
+/// `-psn_…` alone; after `--` everything is a path, so a file named `-x` can be opened.
+fn argument_paths(args: impl IntoIterator<Item = OsString>, cwd: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.to_string_lossy().as_ref() {
+            "--" => paths.extend(args.by_ref().map(PathBuf::from)),
+            // A flag of its own, with no value after it.
+            flag if flag.starts_with("-psn_") || flag.starts_with("--") => {}
+            flag if flag.starts_with('-') => {
+                args.next();
+            }
+            _ => paths.push(PathBuf::from(&arg)),
+        }
+    }
+    paths
+        .into_iter()
+        .map(|path| cwd.join(path))
         .map(|path| path.canonicalize().unwrap_or(path))
         .collect()
 }
@@ -209,7 +258,10 @@ fn launch(
         sidebar: true,
         ..Launch::default()
     };
-    let paths = argument_paths();
+    let paths = argument_paths(
+        std::env::args_os().skip(1),
+        &std::env::current_dir().unwrap_or_default(),
+    );
     if !paths.is_empty() {
         let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) =
             paths.into_iter().partition(|path| path.is_dir());
@@ -231,19 +283,32 @@ fn launch(
         );
     }
     match store.map(Store::load) {
-        Some(Ok(Some(session))) => (
-            Launch {
-                folder: session.folder.filter(|folder| folder.is_dir()),
-                files: session
-                    .files
-                    .into_iter()
-                    .filter(|file| file.path.is_file())
-                    .collect(),
-                active: session.active,
-                sidebar: session.sidebar,
-            },
-            session.window,
-        ),
+        Some(Ok(Some(session))) => {
+            let restored = session.restorable();
+            if !restored.missing.is_empty() {
+                let names: Vec<String> = restored
+                    .missing
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+                notices.push(
+                    format!(
+                        "These were moved or deleted since the last session, so they weren't reopened: {}",
+                        names.join(", ")
+                    )
+                    .into(),
+                );
+            }
+            (
+                Launch {
+                    folder: restored.folder,
+                    files: restored.files,
+                    active: restored.active,
+                    sidebar: session.sidebar,
+                },
+                session.window,
+            )
+        }
         Some(Err(err)) => {
             notices.push(err.into());
             (fresh, None)
@@ -279,6 +344,9 @@ fn main() {
         .detach();
         let mut notices = config::apply(cx);
         register_app_actions(cx);
+        // A quit from the Dock, a logout or `osascript` asks about unsaved files as Quit does
+        // (vendor/gpui/KIL.md).
+        cx.on_should_quit(workspace::should_quit);
         update::init(cx);
         let store = Store::standard();
         let (launch, frame) = launch(store.as_ref(), &mut notices);
@@ -329,4 +397,40 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn argument_paths_should_skip_key_value_pairs() {
+        let cwd = Path::new("/nonexistent-kiled-cwd");
+        assert_eq!(
+            argument_paths(
+                args(&[
+                    "-ApplePersistenceIgnoreState",
+                    "YES",
+                    "a.rs",
+                    "-psn_0_42",
+                    "b.rs"
+                ]),
+                cwd
+            ),
+            vec![cwd.join("a.rs"), cwd.join("b.rs")]
+        );
+    }
+
+    #[test]
+    fn argument_paths_should_take_everything_after_a_double_dash() {
+        let cwd = Path::new("/nonexistent-kiled-cwd");
+        assert_eq!(
+            argument_paths(args(&["--", "-x.rs", "--"]), cwd),
+            vec![cwd.join("-x.rs"), cwd.join("--")]
+        );
+    }
 }

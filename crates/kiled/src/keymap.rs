@@ -269,6 +269,9 @@ commands! {
     Hide: "hide", "Hide Kiled", App, App, crate::Hide, ["cmd-h"];
     HideOthers: "hide_others", "Hide Others", App, App, crate::HideOthers, ["cmd-alt-h"];
     Quit: "quit", "Quit Kiled", App, App, crate::Quit, ["cmd-q"];
+    MinimizeWindow: "minimize_window", "Minimize Window", App, App, crate::Minimize,
+        ["cmd-m"];
+    ZoomWindow: "zoom_window", "Zoom Window", App, App, crate::Zoom, [];
 }
 
 /// A command's row: itself, its name, title, group, scope and default keys.
@@ -623,7 +626,8 @@ mod tests {
                 "cmd-/",
                 "shift-alt-f",
                 "ctrl-g",
-                "cmd-k cmd-w"
+                "cmd-k cmd-w",
+                "cmd-m"
             ]
             .map(|keys| command_for(&table, keys)),
             [
@@ -634,7 +638,8 @@ mod tests {
                 Some(Command::ToggleLineComment),
                 Some(Command::FormatDocument),
                 Some(Command::GoToLine),
-                Some(Command::CloseAllEditors)
+                Some(Command::CloseAllEditors),
+                Some(Command::MinimizeWindow)
             ]
         );
     }

@@ -122,11 +122,12 @@ enum MenuItem {
 /// What a context-menu row does.
 #[derive(Clone)]
 enum MenuAction {
-    /// Tab actions; each names the tab the menu was opened on.
-    CloseTab(usize),
-    CloseOtherTabs(usize),
-    CloseTabsToRight(usize),
-    CloseSavedTabs(usize),
+    /// Tab actions; each names the tab the menu was opened on, by id: an index would name
+    /// another tab once one closed while the menu was open.
+    CloseTab(EntityId),
+    CloseOtherTabs(EntityId),
+    CloseTabsToRight(EntityId),
+    CloseSavedTabs(EntityId),
     CloseAllTabs,
     /// File actions; the path the menu was opened on.
     CopyPath(PathBuf),
@@ -171,6 +172,18 @@ impl MenuColors {
             selected: theme.selected,
         }
     }
+}
+
+/// Where asking about unsaved changes stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unsaved {
+    /// Nothing is being asked.
+    Idle,
+    /// The prompt is up (or its saves are running); another close or quit is turned away
+    /// instead of asking twice.
+    Asking,
+    /// Dealt with for the whole window: it may close, and the app may quit.
+    Departed,
 }
 
 /// What a launch opens.
@@ -275,8 +288,8 @@ pub struct Workspace {
     /// Font size from the config file, for Reset Zoom.
     base_font_size: f32,
     blink: Option<Task<()>>,
-    /// Unsaved changes were dealt with; the window may close.
-    close_confirmed: bool,
+    /// Where asking about unsaved changes stands.
+    unsaved: Unsaved,
     /// The first frame's time after launch was logged.
     drawn: bool,
     editor_subscriptions: HashMap<EntityId, Subscription>,
@@ -360,7 +373,7 @@ impl Workspace {
             titlebar: TitleBar::default(),
             base_font_size: f32::from(cx.global::<Settings>().font_size),
             blink: None,
-            close_confirmed: false,
+            unsaved: Unsaved::Idle,
             drawn: false,
             editor_subscriptions: HashMap::new(),
             _subscriptions: subscriptions,
@@ -770,6 +783,24 @@ impl Workspace {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.confirm_unsaved_or(editors, window, cx, then, |_, _, _| {});
+    }
+
+    /// `confirm_unsaved`, running `on_cancel` instead of `then` when the user cancels, a save
+    /// fails, or another prompt is already up (this one then isn't shown). Exactly one of the
+    /// two runs, unless the window goes first; a held system quit relies on that.
+    fn confirm_unsaved_or(
+        &mut self,
+        editors: Vec<Entity<Editor>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_cancel: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.unsaved == Unsaved::Asking {
+            on_cancel(self, window, cx);
+            return;
+        }
         let dirty: Vec<Entity<Editor>> = editors
             .into_iter()
             .filter(|editor| editor.read(cx).is_dirty())
@@ -799,19 +830,34 @@ impl Workspace {
             )
         };
         let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &buttons, cx);
+        if self.unsaved == Unsaved::Idle {
+            self.unsaved = Unsaved::Asking;
+        }
         cx.spawn_in(window, async move |this, cx| {
-            match answer.await {
+            let go_on = match answer.await {
                 Ok(0) => {
+                    let mut saved = true;
                     for editor in dirty {
                         if !save_editor(&this, &editor, cx).await {
-                            return;
+                            saved = false;
+                            break;
                         }
                     }
+                    saved
                 }
-                Ok(1) => {}
-                _ => return,
-            }
-            let _ = this.update_in(cx, |this, window, cx| then(this, window, cx));
+                Ok(1) => true,
+                _ => false,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.unsaved == Unsaved::Asking {
+                    this.unsaved = Unsaved::Idle;
+                }
+                if go_on {
+                    then(this, window, cx);
+                } else {
+                    on_cancel(this, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -939,37 +985,70 @@ impl Workspace {
     }
 
     fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.close_confirmed {
+        if self.unsaved == Unsaved::Departed {
             return true;
         }
         let editors = self.editors.clone();
-        if editors.iter().all(|editor| !editor.read(cx).is_dirty()) {
+        if self.unsaved == Unsaved::Idle && editors.iter().all(|editor| !editor.read(cx).is_dirty())
+        {
             self.depart(cx);
             return true;
         }
-        self.confirm_unsaved(editors, window, cx, |this, window, _| {
-            this.close_confirmed = true;
+        self.confirm_unsaved(editors, window, cx, |this, window, cx| {
+            // Before the window goes: the session is written with its tabs, and the
+            // language servers end, as when nothing was dirty.
+            this.depart(cx);
             window.remove_window();
         });
         false
     }
 
     /// Quits once unsaved changes are saved or given up; with `reopen`, the new Kiled opens
-    /// once this one is gone (Restart to Update). A cancelled prompt changes nothing.
+    /// once this one is gone (Restart to Update). A cancelled prompt changes nothing, and
+    /// tells a held system quit (`should_quit`) not to go ahead.
     fn quit(&mut self, reopen: bool, window: &mut Window, cx: &mut Context<Self>) {
         let editors = self.editors.clone();
-        self.confirm_unsaved(editors, window, cx, move |this, _, cx| {
-            this.depart(cx);
-            if reopen {
-                update::reopen_on_quit(cx);
-            }
-            cx.quit();
-        });
+        self.confirm_unsaved_or(
+            editors,
+            window,
+            cx,
+            move |this, _, cx| {
+                this.depart(cx);
+                if reopen {
+                    update::reopen_on_quit(cx);
+                }
+                cx.quit();
+            },
+            |_, _, cx| cx.cancel_quit(),
+        );
+    }
+
+    /// The system asks to quit (Dock, logout, `osascript`): yes at once when nothing is
+    /// unsaved; otherwise the Quit flow runs, and its answer (`cx.quit()` or
+    /// `cx.cancel_quit()`) ends the held quit.
+    fn should_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.unsaved == Unsaved::Departed {
+            return true;
+        }
+        if self.unsaved == Unsaved::Idle
+            && self
+                .editors
+                .iter()
+                .all(|editor| !editor.read(cx).is_dirty())
+        {
+            self.depart(cx);
+            return true;
+        }
+        // Quit from the Dock leaves Kiled in the background, where the prompt can't be seen.
+        cx.activate(true);
+        window.activate_window();
+        self.quit(false, window, cx);
+        false
     }
 
     /// Saves what the next launch reopens and ends the language servers.
     fn depart(&mut self, cx: &mut Context<Self>) {
-        self.close_confirmed = true;
+        self.unsaved = Unsaved::Departed;
         self.save_now(cx);
         self.lsp.read(cx).terminate_all();
     }
@@ -1112,6 +1191,7 @@ impl Workspace {
             return;
         };
         let path = editor.read(cx).path().map(Path::to_owned);
+        let id = editor.entity_id();
         let count = self.editors.len();
         let in_folder = path.as_ref().is_some_and(|path| {
             self.folder
@@ -1124,19 +1204,19 @@ impl Workspace {
             action,
         };
         let items = vec![
-            item("Close", true, MenuAction::CloseTab(index)),
-            item("Close Others", count > 1, MenuAction::CloseOtherTabs(index)),
+            item("Close", true, MenuAction::CloseTab(id)),
+            item("Close Others", count > 1, MenuAction::CloseOtherTabs(id)),
             item(
                 "Close to the Right",
                 index + 1 < count,
-                MenuAction::CloseTabsToRight(index),
+                MenuAction::CloseTabsToRight(id),
             ),
             item(
                 "Close Saved",
                 self.editors
                     .iter()
                     .any(|editor| !editor.read(cx).is_dirty()),
-                MenuAction::CloseSavedTabs(index),
+                MenuAction::CloseSavedTabs(id),
             ),
             item(
                 "Close All",
@@ -1241,14 +1321,32 @@ impl Workspace {
     }
 
     fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        // The tab the menu was opened on, where it is now; gone, its actions do nothing.
+        let tab = |this: &Self, id: EntityId| {
+            this.editors
+                .iter()
+                .position(|editor| editor.entity_id() == id)
+        };
         match action {
-            MenuAction::CloseTab(index) => self.close_editor_at(index, window, cx),
-            MenuAction::CloseOtherTabs(index) => self.close_other_editors_from(index, window, cx),
-            MenuAction::CloseTabsToRight(index) => {
-                self.close_editors_to_right_from(index, window, cx);
+            MenuAction::CloseTab(id) => {
+                if let Some(index) = tab(self, id) {
+                    self.close_editor_at(index, window, cx);
+                }
             }
-            MenuAction::CloseSavedTabs(index) => {
-                self.close_saved_editors_keeping(index, window, cx);
+            MenuAction::CloseOtherTabs(id) => {
+                if let Some(index) = tab(self, id) {
+                    self.close_other_editors_from(index, window, cx);
+                }
+            }
+            MenuAction::CloseTabsToRight(id) => {
+                if let Some(index) = tab(self, id) {
+                    self.close_editors_to_right_from(index, window, cx);
+                }
+            }
+            MenuAction::CloseSavedTabs(id) => {
+                if let Some(index) = tab(self, id) {
+                    self.close_saved_editors_keeping(index, window, cx);
+                }
             }
             MenuAction::CloseAllTabs => {
                 let editors = self.editors.clone();
@@ -1361,14 +1459,23 @@ impl Workspace {
 
     fn snapshot(&self, cx: &App) -> Session {
         let mut active = 0;
+        let mut active_path = None;
+        // How far the file kept as active is from the active tab: an untitled tab isn't
+        // saved, so the nearest file stands in for it (the left one on a tie).
+        let mut nearest = usize::MAX;
         let mut files = Vec::new();
         for (index, editor) in self.editors.iter().enumerate() {
             let editor = editor.read(cx);
             let Some(path) = editor.path() else {
                 continue;
             };
-            if Some(index) == self.active {
+            let distance = self
+                .active
+                .map_or(usize::MAX, |active| active.abs_diff(index));
+            if distance < nearest {
+                nearest = distance;
                 active = files.len();
+                active_path = Some(path.to_owned());
             }
             let (line, column) = editor.cursor_position();
             files.push(SavedFile {
@@ -1381,6 +1488,7 @@ impl Workspace {
             folder: self.folder.clone(),
             files,
             active,
+            active_path,
             sidebar: self.sidebar,
             window: self.frame,
         }
@@ -1835,6 +1943,20 @@ fn remapped(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     path.strip_prefix(from).ok().map(|rest| to.join(rest))
 }
 
+/// Answers a quit the system asks for (vendor/gpui/KIL.md): `true` quits now; `false` holds
+/// it until the editor window's Quit flow calls `cx.quit()` or `cx.cancel_quit()`.
+pub fn should_quit(cx: &mut App) -> bool {
+    let Some(workspace) = cx
+        .windows()
+        .iter()
+        .find_map(AnyWindowHandle::downcast::<Workspace>)
+    else {
+        return true;
+    };
+    // An error means the window is gone, and there is nothing left to ask about.
+    workspace.update(cx, Workspace::should_quit).unwrap_or(true)
+}
+
 /// Runs `Quit` in the editor window, for when another window (Settings) has focus.
 pub fn quit_app(cx: &mut App) {
     quit_in_window(false, cx);
@@ -1935,6 +2057,9 @@ fn bind_actions(root: Stateful<gpui::Div>, cx: &mut Context<Workspace>) -> State
         .on_action(cx.listener(|this, _: &CloseEditor, window, cx| {
             if let Some(index) = this.active {
                 this.close_editor_at(index, window, cx);
+            } else if this.should_close_window(window, cx) {
+                // No tabs left: ⌘W closes the window, as in VS Code.
+                window.remove_window();
             }
         }))
         .on_action(cx.listener(|this, _: &CloseAllEditors, window, cx| {
@@ -3410,5 +3535,147 @@ mod tests {
         cx.run_until_parked();
         let closed = workspace.read_with(cx, |this, _| this.context_menu.is_none());
         assert!(closed);
+    }
+
+    /// A workspace with `notes.txt` open and a store, so what it writes can be read back.
+    fn workspace_with_store<'a>(
+        dir: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext, Store) {
+        let store = Store::at(&dir.join("state"));
+        let (workspace, cx) = workspace(Launch::default(), cx);
+        let saved = store.clone();
+        workspace.update_in(cx, |this, window, cx| {
+            this.store = Some(saved);
+            this.open_path(&dir.join("notes.txt"), true, window, cx);
+        });
+        cx.run_until_parked();
+        (workspace, cx, store)
+    }
+
+    #[gpui::test]
+    fn should_quit_with_dirty_tab_should_prompt_and_cancel_keeps_window(cx: &mut TestAppContext) {
+        let dir = scratch("quit-cancel");
+        let (workspace, cx, _) = workspace_with_store(&dir, cx);
+        cx.simulate_input("x");
+        let now = cx.cx.update(should_quit);
+        let asked = cx.has_pending_prompt();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let (unsaved, dirty) = workspace.read_with(cx, |this, cx| {
+            (
+                this.unsaved,
+                this.active_editor()
+                    .map(|editor| editor.read(cx).is_dirty()),
+            )
+        });
+        assert_eq!(
+            (now, asked, unsaved, dirty, cx.windows().len()),
+            (false, true, Unsaved::Idle, Some(true), 1)
+        );
+    }
+
+    #[gpui::test]
+    fn dont_save_should_depart_and_quit(cx: &mut TestAppContext) {
+        let dir = scratch("quit-dont-save");
+        let (workspace, cx, store) = workspace_with_store(&dir, cx);
+        cx.simulate_input("x");
+        let first = cx.cx.update(should_quit);
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        let confirmed = workspace.read_with(cx, |this, _| this.unsaved == Unsaved::Departed);
+        // The Quit flow's `cx.quit()` asks again, and now the answer is yes.
+        let again = cx.cx.update(should_quit);
+        let session = store.load().unwrap().unwrap();
+        assert_eq!(
+            (
+                first,
+                confirmed,
+                again,
+                session.active_path,
+                std::fs::read_to_string(dir.join("notes.txt")).unwrap()
+            ),
+            (
+                false,
+                true,
+                true,
+                Some(dir.join("notes.txt")),
+                "hello\n".to_owned()
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn a_quit_while_a_prompt_is_up_should_not_ask_twice(cx: &mut TestAppContext) {
+        let dir = scratch("quit-reentry");
+        let (workspace, cx, _) = workspace_with_store(&dir, cx);
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("cmd-w");
+        let now = cx.cx.update(should_quit);
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let open = workspace.read_with(cx, |this, _| this.editors.len());
+        assert_eq!((now, cx.has_pending_prompt(), open), (false, false, 1));
+    }
+
+    #[gpui::test]
+    fn closing_dirty_window_should_write_session(cx: &mut TestAppContext) {
+        let dir = scratch("close-window");
+        let (_, cx, store) = workspace_with_store(&dir, cx);
+        cx.simulate_input("x");
+        let closed_at_once = cx.simulate_close();
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        let session = store.load().unwrap().unwrap();
+        assert_eq!(
+            (closed_at_once, session.active_path, cx.windows().len()),
+            (false, Some(dir.join("notes.txt")), 0)
+        );
+    }
+
+    #[gpui::test]
+    fn close_editor_with_no_tabs_should_close_the_window(cx: &mut TestAppContext) {
+        let (_, cx) = workspace(Launch::default(), cx);
+        cx.simulate_keystrokes("cmd-w");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 0);
+    }
+
+    #[gpui::test]
+    fn a_tab_menu_action_should_close_the_tab_it_was_opened_on(cx: &mut TestAppContext) {
+        let dir = scratch("tab-menu-id");
+        let file = |name: &str| SavedFile {
+            path: dir.join(name),
+            line: 1,
+            column: 1,
+        };
+        let (workspace, cx) = workspace(
+            Launch {
+                files: vec![file("notes.txt"), file("src/main.rs")],
+                ..Launch::default()
+            },
+            cx,
+        );
+        // The menu was opened on main.rs (index 1); notes.txt closes before it is chosen.
+        let open = workspace.update_in(cx, |this, window, cx| {
+            let id = this.editors[1].entity_id();
+            this.close_editor_at(0, window, cx);
+            this.run_menu_action(MenuAction::CloseTab(id), window, cx);
+            this.editors.len()
+        });
+        assert_eq!(open, 0);
+    }
+
+    #[gpui::test]
+    fn an_untitled_active_tab_should_save_the_nearest_file_as_active(cx: &mut TestAppContext) {
+        let dir = scratch("untitled-active");
+        let (workspace, cx, _) = workspace_with_store(&dir, cx);
+        cx.simulate_keystrokes("cmd-n");
+        cx.run_until_parked();
+        let session = workspace.read_with(cx, Workspace::snapshot);
+        assert_eq!(
+            (session.active_path, session.active),
+            (Some(dir.join("notes.txt")), 0)
+        );
     }
 }
