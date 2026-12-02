@@ -29,6 +29,7 @@ use futures::{
     FutureExt as _,
     channel::{mpsc as async_mpsc, oneshot},
 };
+use ropey::Rope;
 use serde_json::{Value, json};
 
 use super::{
@@ -43,6 +44,12 @@ const GRACE: Duration = Duration::from_secs(1);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 /// Lines of the server's stderr kept to explain an early exit.
 const STDERR_TAIL: usize = 12;
+/// How long a whole-text `didChange` is held back for a later one to replace: a server
+/// synced in full is sent the whole document per change, which per keystroke is megabytes.
+const SETTLE: Duration = Duration::from_millis(50);
+/// The longest one is held back while changes keep coming, so typing without a pause still
+/// reaches the server.
+const SETTLE_MAX: Duration = Duration::from_millis(250);
 /// What a request that can't be answered any more fails with.
 pub const STOPPED: &str = "the language server stopped; check the status bar for details";
 /// LSP's code for a request the server dropped because the document changed under it.
@@ -109,6 +116,35 @@ pub enum Event {
 
 type Reply = Box<dyn FnOnce(Result<Value, RequestError>) + Send>;
 
+/// What the writer thread is handed. Everything is turned into JSON there, not on the
+/// caller's (the UI's) thread.
+enum Outgoing {
+    /// Written in turn.
+    Message(Value),
+    /// A whole-text `didChange`: held back [`SETTLE`] and replaced by a later one for the
+    /// same document, but written before anything sent after it.
+    Whole(Whole),
+}
+
+struct Whole {
+    uri: String,
+    version: i64,
+    text: Rope,
+}
+
+impl Whole {
+    fn message(&self) -> Value {
+        message(
+            None,
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": self.uri, "version": self.version},
+                "contentChanges": [{"text": self.text.to_string()}],
+            }),
+        )
+    }
+}
+
 struct Shared {
     /// Requests waiting for answers; `None` once the server's output closed, when no more
     /// will come.
@@ -127,7 +163,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A language server we started.
 pub struct Client {
-    outgoing: mpsc::Sender<String>,
+    outgoing: mpsc::Sender<Outgoing>,
     shared: Arc<Shared>,
     /// Requests with a deadline, for the thread that fails them when it passes.
     deadlines: mpsc::Sender<(Instant, i64)>,
@@ -178,7 +214,7 @@ impl Client {
             root: root.to_owned(),
         });
         let (events, events_rx) = async_mpsc::unbounded();
-        let (outgoing, outgoing_rx) = mpsc::channel::<String>();
+        let (outgoing, outgoing_rx) = mpsc::channel::<Outgoing>();
         let (stop, stop_rx) = mpsc::channel::<()>();
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let name = program.file_name().map_or_else(
@@ -188,14 +224,7 @@ impl Client {
 
         thread::Builder::new()
             .name(format!("lsp-write {name}"))
-            .spawn(move || {
-                let mut stdin = stdin;
-                for body in outgoing_rx {
-                    if write_message(&mut stdin, &body).is_err() {
-                        break;
-                    }
-                }
-            })?;
+            .spawn(move || write_out(stdin, &outgoing_rx))?;
 
         keep_stderr(&name, stderr, Arc::clone(&tail))?;
 
@@ -259,13 +288,25 @@ impl Client {
         lock(&self.shared.pending).is_none()
     }
 
-    fn send(&self, message: &Value) {
-        let _ = self.outgoing.send(message.to_string());
+    fn send(&self, message: Value) {
+        let _ = self.outgoing.send(Outgoing::Message(message));
     }
 
     /// Sends a notification.
     pub fn notify(&self, method: &str, params: Value) {
-        self.send(&message(None, method, params));
+        self.send(message(None, method, params));
+    }
+
+    /// Tells a server synced in full that `uri` is now `text`, as `version`. Held back
+    /// briefly, so a burst of keystrokes sends the text once; a later change to the same
+    /// document replaces it. Whatever is sent after it (a request, `didSave`, `didClose`)
+    /// sends it first, so the server never answers about text it hasn't been given.
+    pub fn change_whole(&self, uri: &str, version: i64, text: Rope) {
+        let _ = self.outgoing.send(Outgoing::Whole(Whole {
+            uri: uri.to_owned(),
+            version,
+            text,
+        }));
     }
 
     /// Sends a request and returns its id, or `None` (with `reply` already told) when the
@@ -278,7 +319,7 @@ impl Client {
             reply(Err(RequestError::local(STOPPED)));
             return None;
         }
-        self.send(&message(Some(id), method, params));
+        self.send(message(Some(id), method, params));
         Some(id)
     }
 
@@ -359,7 +400,9 @@ impl Client {
             .name("lsp-shutdown".into())
             .spawn(move || {
                 let _ = wait.recv_timeout(SHUTDOWN_WAIT);
-                let _ = outgoing.send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string());
+                let _ = outgoing.send(Outgoing::Message(
+                    json!({"jsonrpc": "2.0", "method": "exit"}),
+                ));
                 let _ = stop.send(());
             });
         if spawned.is_err() {
@@ -398,7 +441,7 @@ pub struct Request {
     answer: oneshot::Receiver<Result<Value, RequestError>>,
     done: bool,
     shared: Arc<Shared>,
-    outgoing: mpsc::Sender<String>,
+    outgoing: mpsc::Sender<Outgoing>,
 }
 
 impl std::fmt::Debug for Request {
@@ -431,9 +474,13 @@ impl Drop for Request {
 }
 
 /// Stops waiting for request `id`, and tells the server if it hadn't answered yet.
-fn cancel(id: i64, shared: &Shared, outgoing: &mpsc::Sender<String>) -> Option<Reply> {
+fn cancel(id: i64, shared: &Shared, outgoing: &mpsc::Sender<Outgoing>) -> Option<Reply> {
     let reply = lock(&shared.pending).as_mut()?.remove(&id)?;
-    let _ = outgoing.send(message(None, "$/cancelRequest", json!({"id": id})).to_string());
+    let _ = outgoing.send(Outgoing::Message(message(
+        None,
+        "$/cancelRequest",
+        json!({"id": id}),
+    )));
     Some(reply)
 }
 
@@ -442,7 +489,7 @@ fn cancel(id: i64, shared: &Shared, outgoing: &mpsc::Sender<String>) -> Option<R
 fn expire(
     name: &str,
     shared: Arc<Shared>,
-    outgoing: mpsc::Sender<String>,
+    outgoing: mpsc::Sender<Outgoing>,
 ) -> io::Result<mpsc::Sender<(Instant, i64)>> {
     let (deadlines, incoming) = mpsc::channel::<(Instant, i64)>();
     thread::Builder::new()
@@ -477,6 +524,66 @@ fn expire(
             }
         })?;
     Ok(deadlines)
+}
+
+/// Writes the held changes, in the order they were first held.
+fn flush(held: &mut Vec<Whole>, stdin: &mut impl io::Write) -> io::Result<()> {
+    for change in held.drain(..) {
+        write_message(stdin, &change.message().to_string())?;
+    }
+    Ok(())
+}
+
+/// The writer thread's work: writes what it is handed, in order, holding whole-text changes
+/// back (see [`Client::change_whole`]). Ends when the server stops reading, or once the
+/// client and everything holding a sender are gone, after writing what it still held.
+fn write_out(mut stdin: impl io::Write, outgoing: &mpsc::Receiver<Outgoing>) {
+    // Held changes, one per document, in the order they were first held, and when the
+    // oldest of them must go.
+    let mut held: Vec<Whole> = Vec::new();
+    let mut due: Option<Instant> = None;
+    let mut held_since = Instant::now();
+    loop {
+        let next = match due {
+            Some(at) => outgoing.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => outgoing
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let written = match next {
+            Ok(Outgoing::Whole(change)) => {
+                let now = Instant::now();
+                if held.is_empty() {
+                    held_since = now;
+                }
+                // The newer text is all the server needs: the older one is never sent.
+                match held.iter_mut().find(|old| old.uri == change.uri) {
+                    Some(old) => *old = change,
+                    None => held.push(change),
+                }
+                due = Some((now + SETTLE).min(held_since + SETTLE_MAX));
+                Ok(())
+            }
+            // Anything else may be about the held text (a completion at the place just
+            // typed, a save): that goes first.
+            Ok(Outgoing::Message(message)) => {
+                due = None;
+                flush(&mut held, &mut stdin)
+                    .and_then(|()| write_message(&mut stdin, &message.to_string()))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                due = None;
+                flush(&mut held, &mut stdin)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = flush(&mut held, &mut stdin);
+                return;
+            }
+        };
+        if written.is_err() {
+            return;
+        }
+    }
 }
 
 /// Logs what the server writes to stderr, and keeps its last lines to explain an exit.
@@ -557,7 +664,7 @@ fn message(id: Option<i64>, method: &str, params: Value) -> Value {
 fn dispatch(
     body: &[u8],
     shared: &Shared,
-    outgoing: &mpsc::Sender<String>,
+    outgoing: &mpsc::Sender<Outgoing>,
     events: &async_mpsc::UnboundedSender<Event>,
 ) {
     let message: Value = match serde_json::from_slice(body) {
@@ -585,7 +692,7 @@ fn dispatch(
                     "error": {"code": -32601, "message": err},
                 }),
             };
-            let _ = outgoing.send(response.to_string());
+            let _ = outgoing.send(Outgoing::Message(response));
         }
         (Some(method), None) => {
             let _ = events.unbounded_send(Event::Notification {
@@ -662,6 +769,7 @@ while IFS= read -r line; do
   case "$line" in
     Content-Length:*) len=${line#Content-Length: }; len=${len%$'\r'} ;;
     $'\r') body=$(dd bs=1 count="$len" 2>/dev/null)
+      printf '%s\n' "$body" >> "$1.log"
       case "$body" in
         *'"initialize"'*) reply '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'
                           reply '{"jsonrpc":"2.0","method":"hello","params":{}}' ;;
@@ -873,6 +981,111 @@ done
                 .as_deref()
                 .is_some_and(|why| why.contains("invalid digit")),
             "{broken:?}"
+        );
+    }
+
+    /// What the fake server read so far, one line per message: its method, and for a
+    /// change, the document and version it brings and the text it carries.
+    fn received(grandchild: &Path) -> Vec<String> {
+        let log = std::fs::read_to_string(grandchild.with_extension("pid.log")).unwrap_or_default();
+        log.lines()
+            .map(|line| {
+                let message: Value = serde_json::from_str(line).unwrap();
+                let method = message["method"].as_str().unwrap_or_default();
+                let doc = &message["params"]["textDocument"];
+                match method {
+                    "textDocument/didChange" => format!(
+                        "change {} {} {}",
+                        doc["uri"].as_str().unwrap(),
+                        doc["version"],
+                        message["params"]["contentChanges"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|change| change["text"].as_str().unwrap())
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    ),
+                    _ => method.to_owned(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn whole_text_changes_should_settle_into_one_sent_before_what_follows() {
+        let dir = scratch("settle");
+        let (client, _events, grandchild) = start_fake(&dir);
+        client.change_whole("file:///a", 1, Rope::from("a1"));
+        client.change_whole("file:///b", 1, Rope::from("b1"));
+        client.change_whole("file:///a", 2, Rope::from("a2"));
+        client.change_whole("file:///a", 3, Rope::from("a3"));
+        // Asked at once, about the text just typed: the server must have that text first.
+        let _ = block_on(client.request("textDocument/formatting", json!({})));
+        let sent = received(&grandchild);
+        client.shutdown();
+        assert_eq!(
+            sent,
+            [
+                "change file:///a 3 a3",
+                "change file:///b 1 b1",
+                "textDocument/formatting"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_change_should_go_once_typing_pauses_or_runs_on() {
+        let dir = scratch("pause");
+        let (client, _events, grandchild) = start_fake(&dir);
+        let typed = Instant::now();
+        client.change_whole("file:///a", 1, Rope::from("x"));
+        let mut waited = None;
+        while typed.elapsed() < Duration::from_secs(5) {
+            if !received(&grandchild).is_empty() {
+                waited = Some(typed.elapsed());
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Typing without a pause: changes faster than SETTLE still go out within SETTLE_MAX.
+        let typing = Instant::now();
+        let mut version = 2;
+        while typing.elapsed() < SETTLE_MAX * 2 {
+            client.change_whole("file:///a", version, Rope::from(format!("x{version}")));
+            version += 1;
+            thread::sleep(SETTLE / 3);
+        }
+        let during = received(&grandchild).len();
+        client.shutdown();
+        assert!(
+            waited.is_some_and(|waited| waited >= SETTLE && waited < Duration::from_secs(5)),
+            "{waited:?}"
+        );
+        assert!(during >= 2, "{during}");
+    }
+
+    #[test]
+    fn incremental_changes_should_all_be_sent_in_order() {
+        let dir = scratch("incremental");
+        let (client, _events, grandchild) = start_fake(&dir);
+        let change = |version: i64, text: &str| {
+            json!({"textDocument": {"uri": "file:///a", "version": version},
+                "contentChanges": [{"range": {"start": {"line": 0, "character": 0},
+                    "end": {"line": 0, "character": 0}}, "text": text}]})
+        };
+        client.notify("textDocument/didChange", change(1, "a"));
+        client.notify("textDocument/didChange", change(2, "b"));
+        let _ = block_on(client.request("textDocument/formatting", json!({})));
+        let sent = received(&grandchild);
+        client.shutdown();
+        assert_eq!(
+            sent,
+            [
+                "change file:///a 1 a",
+                "change file:///a 2 b",
+                "textDocument/formatting"
+            ]
         );
     }
 

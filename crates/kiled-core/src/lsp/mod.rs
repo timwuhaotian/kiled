@@ -9,4 +9,4 @@ mod transport;
 pub use client::{
     CONTENT_MODIFIED, Client, Event, REQUEST_CANCELLED, Request, RequestError, STOPPED,
 };
-pub use env::{find_program, find_server, login_path, server_path};
+pub use env::{find_program, find_server, login_path, root_for, server_path};

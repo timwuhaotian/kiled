@@ -25,7 +25,7 @@ use kiled_core::{
     lsp::{
         Client, Event, Request, find_program, find_server, login_path,
         protocol::{self, TextSync},
-        server_path,
+        root_for, server_path,
     },
 };
 use ropey::Rope;
@@ -102,30 +102,6 @@ impl Server {
 }
 
 impl EventEmitter<LspEvent> for Lsp {}
-
-/// Where a server serving `path` runs: the open folder holding it, else the nearest folder
-/// above it with one of the server's root markers, else the file's own folder.
-fn root_for(path: &Path, folder: Option<&Path>, markers: &[&str]) -> PathBuf {
-    if let Some(folder) = folder
-        && path.starts_with(folder)
-    {
-        return folder.to_owned();
-    }
-    let dir = path.parent().unwrap_or_else(|| Path::new("/"));
-    dir.ancestors()
-        .find(|dir| markers.iter().any(|marker| dir.join(marker).exists()))
-        .unwrap_or(dir)
-        .to_owned()
-}
-
-/// `initializationOptions` a server needs to do its part.
-fn initialization_options(server: &str) -> Value {
-    match server {
-        // Formats only when told it may.
-        "vscode-json-language-server" => json!({"provideFormatter": true}),
-        _ => Value::Null,
-    }
-}
 
 impl Lsp {
     pub fn new(_: &mut Context<Self>) -> Self {
@@ -268,7 +244,6 @@ impl Lsp {
 
     /// Restarts the servers named `name` (as `[servers]` and the status bar name them), or
     /// every server: for one that is stuck, or was just installed or configured.
-    #[allow(dead_code, reason = "for the editor and workspace to call")]
     pub fn restart(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
         for index in 0..self.servers.len() {
             let server = &self.servers[index];
@@ -282,7 +257,6 @@ impl Lsp {
 
     /// Tries again every server that crashed or wasn't found (for a window coming back to
     /// the front: the user may have installed one meanwhile).
-    #[allow(dead_code, reason = "for the editor and workspace to call")]
     pub fn retry_dead(&mut self, cx: &mut Context<Self>) {
         for index in 0..self.servers.len() {
             if self.servers[index].is_dead() {
@@ -311,7 +285,9 @@ impl Lsp {
             .find(|server| server.id == id && server.state == State::Running)
     }
 
-    /// The document changed; `rope` is its text now, for a server that wants it whole.
+    /// The document changed; `rope` is its text now, for a server that wants it whole. Such
+    /// a server is sent it after a short pause in typing, or before whatever is sent next
+    /// (see [`Client::change_whole`]), and turned into JSON off this thread.
     pub fn did_change(
         &self,
         id: ServerId,
@@ -326,16 +302,17 @@ impl Lsp {
         let Some(client) = &server.client else {
             return;
         };
-        let full = match server.caps.sync {
+        match server.caps.sync {
             // It reads the files itself, if it cares at all.
-            TextSync::None => return,
-            TextSync::Full => Some(rope.to_string()),
-            TextSync::Incremental => None,
-        };
-        client.notify(
-            "textDocument/didChange",
-            protocol::did_change(uri, version, changes, full.as_deref()),
-        );
+            TextSync::None => {}
+            // A rope clone shares its text: copying it out is the writer thread's work.
+            TextSync::Full => client.change_whole(uri, version, rope.clone()),
+            // Every edit counts, in order: nothing is held back or replaced.
+            TextSync::Incremental => client.notify(
+                "textDocument/didChange",
+                protocol::did_change(uri, version, changes, None),
+            ),
+        }
     }
 
     /// The document was saved as `rope`, which goes along for a server that asked for it
@@ -468,7 +445,7 @@ impl Lsp {
         }));
         let initialize = client.request(
             "initialize",
-            protocol::initialize(&server.root, initialization_options(spec.name)),
+            protocol::initialize(&server.root, spec.initialization_options()),
         );
         let timeout = cx.background_executor().timer(INITIALIZE_WAIT);
         cx.spawn(async move |this, cx| {
@@ -948,6 +925,110 @@ mod tests {
         }
     }
 
+    /// A server that writes each message it reads to the file it is given, one per line,
+    /// and answers every request with `null`.
+    const LOGGING_SERVER: &str = r#"
+reply() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+while IFS= read -r line; do
+  case "$line" in
+    Content-Length:*) len=${line#Content-Length: }; len=${len%$'\r'} ;;
+    $'\r') body=$(dd bs=1 count="$len" 2>/dev/null)
+      printf '%s\n' "$body" >> "$1"
+      case "$body" in
+        *'"id":'*) id=${body#*'"id":'}; id=${id%%[,\}]*}
+          reply '{"jsonrpc":"2.0","id":'"$id"',"result":null}' ;;
+      esac ;;
+  esac
+done
+"#;
+
+    #[gpui::test]
+    fn a_request_should_reach_the_server_after_the_changes_before_it(cx: &mut TestAppContext) {
+        let (dir, editor, lsp, cx) = toml_editor("ordering", cx);
+        let script = dir.join("server.sh");
+        std::fs::write(&script, LOGGING_SERVER).unwrap();
+        let log = dir.join("received.log");
+        let _ = std::fs::remove_file(&log);
+        let start = || {
+            Arc::new(
+                Client::start(
+                    Path::new("/bin/bash"),
+                    &[script.to_str().unwrap(), log.to_str().unwrap()],
+                    &dir,
+                    &OsString::from("/bin:/usr/bin"),
+                )
+                .unwrap()
+                .0,
+            )
+        };
+        let whole = running_server(7, &editor, TextSync::Full);
+        let edits = running_server(8, &editor, TextSync::Incremental);
+        let client = start();
+        lsp.update(cx, |lsp, _| {
+            lsp.servers.push(Server {
+                client: Some(Arc::clone(&client)),
+                ..whole
+            });
+            lsp.servers.push(Server {
+                client: Some(Arc::clone(&client)),
+                ..edits
+            });
+        });
+        let at = kiled_core::document::Position {
+            line: 0,
+            character: 0,
+        };
+        let request = lsp.update(cx, |lsp, _| {
+            // Typed fast: the whole-text server needs only the last text; the incremental one
+            // every edit.
+            for (version, text) in [(1, "a"), (2, "ab"), (3, "abc")] {
+                lsp.did_change(7, "file:///x/a.toml", version, &[], &Rope::from(text));
+            }
+            for (version, text) in [(1, "a"), (2, "b")] {
+                let change = LspChange {
+                    start: at,
+                    end: at,
+                    text: text.to_owned(),
+                };
+                lsp.did_change(8, "file:///x/b.toml", version, &[change], &Rope::new());
+            }
+            // Completion at once: it must not overtake the text it is about.
+            lsp.request_with(7, "textDocument/completion", json!({}), Duration::MAX)
+        });
+        let _ = futures::executor::block_on(request.unwrap());
+        let sent: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let message: Value = serde_json::from_str(line).unwrap();
+                let changes = message["params"]["contentChanges"]
+                    .as_array()
+                    .map(|changes| {
+                        changes
+                            .iter()
+                            .map(|change| change["text"].as_str().unwrap().to_owned())
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    });
+                format!(
+                    "{} {}",
+                    message["method"].as_str().unwrap(),
+                    changes.unwrap_or_default()
+                )
+            })
+            .collect();
+        client.shutdown();
+        assert_eq!(
+            sent,
+            [
+                "textDocument/didChange abc",
+                "textDocument/didChange a",
+                "textDocument/didChange b",
+                "textDocument/completion "
+            ]
+        );
+    }
+
     fn publish(lsp: &gpui::Entity<Lsp>, id: ServerId, cx: &mut gpui::VisualTestContext) {
         let range = json!({"start": {"line": 0, "character": 0},
             "end": {"line": 0, "character": 0}});
@@ -992,22 +1073,5 @@ mod tests {
         lsp.update(cx, |lsp, cx| lsp.restart(None, cx));
         let after = editor.read_with(cx, |editor, _| editor.doc.diagnostics().len());
         assert_eq!((before, after), (1, 0));
-    }
-
-    #[test]
-    fn root_should_be_the_folder_else_the_nearest_marker() {
-        let dir = std::env::temp_dir().join(format!("kiled-root-{}", std::process::id()));
-        let crate_dir = dir.join("tools/crate");
-        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
-        std::fs::write(crate_dir.join("Cargo.toml"), "").unwrap();
-        let file = crate_dir.join("src/main.rs");
-        assert_eq!(
-            (
-                root_for(&file, Some(&dir), &["Cargo.toml"]),
-                root_for(&file, None, &["Cargo.toml"]),
-                root_for(&file, None, &[]),
-            ),
-            (dir.clone(), crate_dir.clone(), crate_dir.join("src"))
-        );
     }
 }

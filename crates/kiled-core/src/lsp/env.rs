@@ -110,6 +110,22 @@ pub fn server_path(login: Option<&OsStr>) -> OsString {
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
+/// Where a server serving `path` runs: the open `folder` holding it, else the nearest folder
+/// above it with one of the server's root `markers`, else the file's own folder.
+#[must_use]
+pub fn root_for(path: &Path, folder: Option<&Path>, markers: &[&str]) -> PathBuf {
+    if let Some(folder) = folder
+        && path.starts_with(folder)
+    {
+        return folder.to_owned();
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+    dir.ancestors()
+        .find(|dir| markers.iter().any(|marker| dir.join(marker).exists()))
+        .unwrap_or(dir)
+        .to_owned()
+}
+
 /// What `program` runs: itself if it is a path (`~` allowed), else the first executable of
 /// that name on `path`.
 #[must_use]
@@ -178,6 +194,23 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_should_be_the_folder_else_the_nearest_marker() {
+        let dir = std::env::temp_dir().join(format!("kiled-root-{}", std::process::id()));
+        let crate_dir = dir.join("tools/crate");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(crate_dir.join("Cargo.toml"), "").unwrap();
+        let file = crate_dir.join("src/main.rs");
+        assert_eq!(
+            (
+                root_for(&file, Some(&dir), &["Cargo.toml"]),
+                root_for(&file, None, &["Cargo.toml"]),
+                root_for(&file, None, &[]),
+            ),
+            (dir.clone(), crate_dir.clone(), crate_dir.join("src"))
+        );
+    }
 
     #[test]
     fn find_program_should_search_the_path_in_order() {

@@ -118,6 +118,18 @@ pub struct Server {
     /// The npm package it comes in, if it does: an older major version than this is passed
     /// over, and the open folder's own install is a fallback when `PATH` has none.
     pub npm: Option<(&'static str, u32)>,
+    /// The `initializationOptions` it needs to do its part, as JSON; `None` for none.
+    pub init_options: Option<&'static str>,
+}
+
+impl Server {
+    /// Its `initializationOptions`, for `initialize`: `null` when it needs none.
+    #[must_use]
+    pub fn initialization_options(&self) -> serde_json::Value {
+        self.init_options
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default()
+    }
 }
 
 /// Every server Kiled knows how to start.
@@ -129,6 +141,7 @@ pub static SERVERS: [Server; 6] = [
         install: "rustup component add rust-analyzer",
         root_markers: &["Cargo.toml"],
         npm: None,
+        init_options: None,
     },
     // TypeScript 7's compiler is its own language server, native and fast.
     Server {
@@ -138,6 +151,7 @@ pub static SERVERS: [Server; 6] = [
         install: "npm install -g typescript",
         root_markers: &["package.json", "tsconfig.json", "jsconfig.json"],
         npm: Some(("typescript", 7)),
+        init_options: None,
     },
     // For TypeScript 6 and older, which still ship tsserver.
     Server {
@@ -147,6 +161,7 @@ pub static SERVERS: [Server; 6] = [
         install: "npm install -g typescript-language-server typescript@6",
         root_markers: &["package.json", "tsconfig.json", "jsconfig.json"],
         npm: Some(("typescript-language-server", 0)),
+        init_options: None,
     },
     Server {
         name: "vscode-json-language-server",
@@ -155,6 +170,8 @@ pub static SERVERS: [Server; 6] = [
         install: "npm install -g vscode-langservers-extracted",
         root_markers: &["package.json"],
         npm: Some(("vscode-langservers-extracted", 0)),
+        // Formats only when told it may.
+        init_options: Some(r#"{"provideFormatter": true}"#),
     },
     Server {
         name: "yaml-language-server",
@@ -163,6 +180,7 @@ pub static SERVERS: [Server; 6] = [
         install: "npm install -g yaml-language-server",
         root_markers: &[],
         npm: Some(("yaml-language-server", 0)),
+        init_options: None,
     },
     Server {
         name: "taplo",
@@ -171,6 +189,7 @@ pub static SERVERS: [Server; 6] = [
         install: "brew install taplo",
         root_markers: &["Cargo.toml", "pyproject.toml", ".taplo.toml"],
         npm: None,
+        init_options: None,
     },
 ];
 
@@ -424,6 +443,25 @@ pub fn for_path(path: &Path) -> Option<&'static Language> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_servers_initialization_options_should_parse() {
+        let broken: Vec<&str> = SERVERS
+            .iter()
+            .filter(|server| {
+                server.init_options.is_some() == server.initialization_options().is_null()
+            })
+            .map(|server| server.name)
+            .collect();
+        let json = server("vscode-json-language-server").map(Server::initialization_options);
+        assert_eq!(
+            (broken, json),
+            (
+                Vec::new(),
+                Some(serde_json::json!({"provideFormatter": true}))
+            )
+        );
+    }
 
     #[test]
     fn every_highlight_query_should_compile_against_its_grammar() {
