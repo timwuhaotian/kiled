@@ -362,28 +362,48 @@ struct Columns<'a> {
     anchors: Vec<(usize, usize)>,
 }
 
+/// The first char of `line` that reaches column `from` (its right edge at or past it), and
+/// its column; the line's end and its width if none does.
+///
+/// Runs of printable ASCII, a column each, are stepped over a rope chunk (about a kilobyte)
+/// at a time rather than char by char: this runs for every line in view on every paint, the
+/// cursor's blink included, and on a minified file scrolled to the end of its one line a
+/// char-by-char walk of millions of chars took tens of milliseconds a frame.
+fn anchor(rope: &Rope, line: usize, from: usize, tab: usize) -> (usize, usize) {
+    let start = rope.line_to_char(line);
+    let end = text::line_end(rope, line);
+    let mut at = start;
+    let mut col = 0;
+    for chunk in rope.slice(start..end).chunks() {
+        // Each of these chars is one column wide and none is a tab, so a chunk of only them
+        // that ends short of `from` has no anchor in it. Checked without stopping early, so
+        // it compiles to SIMD: ~0.1 ms for 6.5 MB, against ~20 ms walking char by char.
+        if col + chunk.len() < from
+            && chunk
+                .bytes()
+                .fold(true, |plain, byte| plain & (byte.wrapping_sub(b' ') < 0x5f))
+        {
+            col += chunk.len();
+            at += chunk.len();
+            continue;
+        }
+        for ch in chunk.chars() {
+            let width = char_width(ch, col, tab);
+            if col + width >= from {
+                return (at, col);
+            }
+            col += width;
+            at += 1;
+        }
+    }
+    (end, col)
+}
+
 impl<'a> Columns<'a> {
     fn new(rope: &'a Rope, lines: Range<usize>, cols: Range<usize>, tab: usize) -> Self {
         let from = cols.start.saturating_sub(LEFT_SLACK);
         let first_line = lines.start;
-        let anchors = lines
-            .map(|line| {
-                let start = rope.line_to_char(line);
-                let mut col = 0;
-                for (index, ch) in rope
-                    .slice(start..text::line_end(rope, line))
-                    .chars()
-                    .enumerate()
-                {
-                    let width = char_width(ch, col, tab);
-                    if col + width >= from {
-                        return (start + index, col);
-                    }
-                    col += width;
-                }
-                (text::line_end(rope, line), col)
-            })
-            .collect();
+        let anchors = lines.map(|line| anchor(rope, line, from, tab)).collect();
         Self {
             rope,
             tab,
@@ -821,6 +841,35 @@ mod tests {
         }
         let columns = Columns::new(&rope, 1..2, 0..10, 4);
         assert_eq!(columns.column(1, rope.line_to_char(1) + 1), 4);
+    }
+
+    #[test]
+    fn anchors_should_match_a_char_by_char_walk_across_chunks() {
+        // Several rope chunks long: whole chunks of plain ASCII are stepped over at once, and
+        // tabs, wide chars and zero-width controls land in some of them.
+        let mut line = "x".repeat(3000);
+        line.push_str("\ta中\u{1}b");
+        line.push_str(&"y".repeat(5000));
+        line.push('中');
+        line.push_str(&"z".repeat(2000));
+        let rope = Rope::from(format!("{line}\nnext\n"));
+        let naive = |from: usize| {
+            let mut col = 0;
+            for (index, ch) in line.chars().enumerate() {
+                let width = char_width(ch, col, 4);
+                if col + width >= from {
+                    return (index, col);
+                }
+                col += width;
+            }
+            (line.chars().count(), col)
+        };
+        for from in (0..12_000)
+            .step_by(7)
+            .chain([3000, 3001, 3004, 3005, 3006, 3007, 3008])
+        {
+            assert_eq!(anchor(&rope, 0, from, 4), naive(from), "{from}");
+        }
     }
 
     #[test]

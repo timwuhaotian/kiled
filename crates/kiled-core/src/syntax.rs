@@ -67,6 +67,29 @@ fn point(rope: &Rope, offset: usize) -> (usize, Point) {
     )
 }
 
+/// One capture of the highlight query: the whole node, not clipped to the bytes asked for.
+#[derive(Clone, Debug, PartialEq)]
+struct Capture {
+    node: Range<usize>,
+    specificity: usize,
+    kind: Highlight,
+}
+
+/// Orders `captures` to paint one over the other: outer nodes first, so the nodes inside them
+/// paint over them; for one node, the more specific capture last, then the later pattern (the
+/// sort is stable). By the whole nodes, not their clipped parts: an outer and an inner node
+/// ending together that both start left of the window clip to the same bytes, and would then
+/// be ordered by specificity alone, so the outer could paint over the inner.
+fn sort_for_painting(captures: &mut [Capture]) {
+    captures.sort_by_key(|capture| {
+        (
+            capture.node.start,
+            std::cmp::Reverse(capture.node.end),
+            capture.specificity,
+        )
+    });
+}
+
 impl Syntax {
     /// Parses `rope` as `language`. `None` if the grammar can't be loaded.
     pub fn new(language: &'static Language, rope: &Rope) -> Option<Self> {
@@ -145,7 +168,7 @@ impl Syntax {
             return Vec::new();
         }
         self.cursor.set_byte_range(bytes.clone());
-        let mut captures: Vec<(usize, usize, usize, Highlight)> = Vec::new();
+        let mut captures: Vec<Capture> = Vec::new();
         let mut matches =
             self.cursor
                 .captures(&highlighter.query, self.tree.root_node(), RopeText(rope));
@@ -154,24 +177,25 @@ impl Syntax {
             let Some(Some(kind)) = highlighter.kinds.get(capture.index as usize) else {
                 continue;
             };
-            let start = capture.node.start_byte().max(bytes.start);
-            let end = capture.node.end_byte().min(bytes.end);
+            let node = capture.node.start_byte()..capture.node.end_byte();
             let specificity = highlighter
                 .specificity
                 .get(capture.index as usize)
                 .copied()
                 .unwrap_or(1);
-            if start < end {
-                captures.push((start, end, specificity, *kind));
+            if node.start.max(bytes.start) < node.end.min(bytes.end) {
+                captures.push(Capture {
+                    node,
+                    specificity,
+                    kind: *kind,
+                });
             }
         }
-        // Outer nodes first, so the nodes inside them paint over them; for one node, the more
-        // specific capture paints last, then the later pattern (the sort is stable).
-        captures.sort_by_key(|&(start, end, specificity, _)| {
-            (start, std::cmp::Reverse(end), specificity)
-        });
+        sort_for_painting(&mut captures);
         let mut painted: Vec<Option<Highlight>> = vec![None; bytes.len()];
-        for (start, end, _, kind) in captures {
+        for Capture { node, kind, .. } in captures {
+            let start = node.start.max(bytes.start);
+            let end = node.end.min(bytes.end);
             painted[start - bytes.start..end - bytes.start].fill(Some(kind));
         }
         let mut spans: Vec<(Range<usize>, Highlight)> = Vec::new();
@@ -273,6 +297,26 @@ mod tests {
             ),
             (vec![Highlight::Property], vec![Highlight::String])
         );
+    }
+
+    #[test]
+    fn inner_nodes_should_paint_last_even_when_clipped_to_the_same_bytes() {
+        // An outer node and the inner one it ends with, both starting left of a window at
+        // 10..20: clipped, both are 10..20, and the outer's more specific capture would sort
+        // last and paint over the inner.
+        let outer = Capture {
+            node: 0..20,
+            specificity: 3,
+            kind: Highlight::Property,
+        };
+        let inner = Capture {
+            node: 5..20,
+            specificity: 1,
+            kind: Highlight::Escape,
+        };
+        let mut captures = vec![inner.clone(), outer.clone()];
+        sort_for_painting(&mut captures);
+        assert_eq!(captures, vec![outer, inner]);
     }
 
     #[test]
