@@ -68,9 +68,11 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
   tabs and in the explorer.
 - **Drags select past the editor's edge**, scrolling as they go.
 - **Go to File** ranks large folders in the background, so typing stays smooth.
-- **Back and Forward** land on the same code after edits above it.
+- **Back and Forward** land on the same code after edits above it, follow a file through
+  Save As, and remember the last 100 places.
 - **Coming back to Kiled** checks open files and the explorer for changes in the background,
-  so it doesn't stall on a slow disk.
+  so it doesn't stall on a slow disk. A file changed while you were composing with an input
+  method is looked at again once the composition ends.
 - **Updates are checked again before they install**, and a failed check offers
   **Try Again**. Downloads are HTTPS only, from this repository only.
 - **Muted text and comments** are easier to read: they meet WCAG AA contrast in every theme.

@@ -5236,4 +5236,312 @@ mod tests {
         let text = editor.read_with(cx, |editor, _| editor.document().rope().to_string());
         assert_eq!(text, "hello\n");
     }
+
+    fn active_path(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<PathBuf> {
+        workspace.read_with(cx, |this, cx| {
+            this.active_editor()
+                .and_then(|editor| editor.read(cx).path().map(Path::to_owned))
+        })
+    }
+
+    fn active_dirty(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<bool> {
+        workspace.read_with(cx, |this, cx| {
+            this.active_editor()
+                .map(|editor| editor.read(cx).is_dirty())
+        })
+    }
+
+    #[gpui::test]
+    fn opening_another_folder_with_unsaved_changes_should_ask_first(cx: &mut TestAppContext) {
+        let dir = scratch("switch-folder");
+        let other = scratch("switch-folder-other");
+        let (workspace, cx) = workspace(
+            Launch {
+                folder: Some(dir.clone()),
+                ..one_file(&dir)
+            },
+            cx,
+        );
+        cx.simulate_input("x");
+        let switch = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |this, window, cx| {
+                this.open_paths(vec![other.clone()], window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let folder =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |this, _| this.folder.clone());
+        switch(cx);
+        let asked = cx.has_pending_prompt();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        // Cancel: the folder and its unsaved tab stay as they were.
+        let cancelled = (
+            folder(cx),
+            open_paths(&workspace, cx),
+            active_dirty(&workspace, cx),
+        );
+        switch(cx);
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                asked,
+                cancelled,
+                folder(cx),
+                open_paths(&workspace, cx),
+                std::fs::read_to_string(dir.join("notes.txt")).unwrap()
+            ),
+            (
+                true,
+                (Some(dir.clone()), vec![dir.join("notes.txt")], Some(true)),
+                Some(other.clone()),
+                Vec::new(),
+                "xhello\n".to_owned()
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn files_handed_over_without_a_folder_should_open_as_tabs_and_keep_it(cx: &mut TestAppContext) {
+        // What a drop of files alone (no folder) hands to `open_paths`: no folder switch,
+        // so nothing to ask about even with unsaved changes.
+        let dir = scratch("files-only");
+        let (workspace, cx) = workspace(
+            Launch {
+                folder: Some(dir.clone()),
+                ..one_file(&dir)
+            },
+            cx,
+        );
+        cx.simulate_input("x");
+        workspace.update_in(cx, |this, window, cx| {
+            this.open_paths(vec![dir.join("src/main.rs")], window, cx);
+        });
+        cx.run_until_parked();
+        let folder = workspace.read_with(cx, |this, _| this.folder.clone());
+        assert_eq!(
+            (
+                cx.has_pending_prompt(),
+                folder,
+                open_paths(&workspace, cx),
+                active_path(&workspace, cx)
+            ),
+            (
+                false,
+                Some(dir.clone()),
+                vec![dir.join("notes.txt"), dir.join("src/main.rs")],
+                Some(dir.join("src/main.rs"))
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn closing_a_dirty_window_should_stay_on_cancel_and_close_on_dont_save(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = scratch("close-window-cancel");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        cx.simulate_input("x");
+        let first = cx.simulate_close();
+        let asked = cx.has_pending_prompt();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let kept = (cx.windows().len(), active_dirty(&workspace, cx));
+        let second = cx.simulate_close();
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                first,
+                asked,
+                kept,
+                second,
+                cx.windows().len(),
+                std::fs::read_to_string(dir.join("notes.txt")).unwrap()
+            ),
+            (false, true, (1, Some(true)), false, 0, "hello\n".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn quit_with_unsaved_changes_should_ask_and_stay_on_cancel(cx: &mut TestAppContext) {
+        let dir = scratch("cmd-q-ask");
+        let (workspace, cx, _) = workspace_with_store(&dir, cx);
+        cx.simulate_input("x");
+        cx.dispatch_action(crate::Quit);
+        cx.run_until_parked();
+        let asked = cx.has_pending_prompt();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        // A cancelled ⌘Q has no held system quit to answer: neither quit nor cancel_quit.
+        let cancelled = (
+            cx.cx.update(|cx| cx.quit_calls()),
+            active_dirty(&workspace, cx),
+            cx.windows().len(),
+        );
+        cx.dispatch_action(crate::Quit);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert_eq!(
+            (
+                asked,
+                cancelled,
+                cx.cx.update(|cx| cx.quit_calls()),
+                std::fs::read_to_string(dir.join("notes.txt")).unwrap()
+            ),
+            (
+                true,
+                (QuitCalls::default(), Some(true), 1),
+                QuitCalls { quit: 1, cancel: 0 },
+                "hello\n".to_owned()
+            )
+        );
+    }
+
+    /// Types into `notes.txt`, changes it on disk, saves and gives `answer`: what the
+    /// prompt said, then the editor's text and dirtiness and what's on disk.
+    fn save_over_a_disk_change(
+        name: &str,
+        answer: &str,
+        cx: &mut TestAppContext,
+    ) -> (Option<String>, String, bool, String) {
+        let dir = scratch(name);
+        let file = dir.join("notes.txt");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        cx.simulate_input("x");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, "changed elsewhere\n").unwrap();
+        cx.simulate_keystrokes("cmd-s");
+        cx.run_until_parked();
+        let asked = cx.pending_prompt().map(|(message, _)| message);
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        let (text, dirty) = workspace.read_with(cx, |this, cx| {
+            let editor = this.active_editor().unwrap().read(cx);
+            (editor.document().rope().to_string(), editor.is_dirty())
+        });
+        (asked, text, dirty, std::fs::read_to_string(&file).unwrap())
+    }
+
+    #[gpui::test]
+    fn saving_over_a_file_changed_on_disk_should_overwrite_when_told(cx: &mut TestAppContext) {
+        assert_eq!(
+            save_over_a_disk_change("overwrite", "Overwrite", cx),
+            (
+                Some("The file has been changed on disk.".to_owned()),
+                "xhello\n".to_owned(),
+                false,
+                "xhello\n".to_owned()
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn saving_over_a_file_changed_on_disk_should_change_nothing_on_cancel(cx: &mut TestAppContext) {
+        assert_eq!(
+            save_over_a_disk_change("overwrite-cancel", "Cancel", cx),
+            (
+                Some("The file has been changed on disk.".to_owned()),
+                "xhello\n".to_owned(),
+                true,
+                "changed elsewhere\n".to_owned()
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn back_and_forward_should_cross_files(cx: &mut TestAppContext) {
+        let dir = scratch("back-forward-files");
+        let (workspace, cx) = workspace(
+            Launch {
+                folder: Some(dir.clone()),
+                sidebar: true,
+                ..one_file(&dir)
+            },
+            cx,
+        );
+        cx.simulate_keystrokes("cmd-p");
+        cx.simulate_input("mainrs");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let jumped = active_path(&workspace, cx);
+        cx.simulate_keystrokes("ctrl--");
+        let back = active_path(&workspace, cx);
+        cx.simulate_keystrokes("ctrl-shift--");
+        let forward = active_path(&workspace, cx);
+        assert_eq!(
+            [jumped, back, forward],
+            [
+                Some(dir.join("src/main.rs")),
+                Some(dir.join("notes.txt")),
+                Some(dir.join("src/main.rs"))
+            ]
+        );
+        // Both files stay open: Back switches tabs rather than reopening.
+        assert_eq!(
+            open_paths(&workspace, cx),
+            [dir.join("notes.txt"), dir.join("src/main.rs")]
+        );
+    }
+
+    #[gpui::test]
+    fn closing_the_window_should_leave_a_session_that_reopens_as_it_was(cx: &mut TestAppContext) {
+        let dir = scratch("restore-round-trip");
+        let store = Store::at(&dir.join("state"));
+        let file = |name: &str| SavedFile {
+            path: dir.join(name),
+            line: 1,
+            column: 1,
+        };
+        {
+            let (workspace, cx) = workspace(
+                Launch {
+                    folder: Some(dir.clone()),
+                    files: vec![file("notes.txt"), file("src/main.rs")],
+                    sidebar: true,
+                    ..Launch::default()
+                },
+                cx,
+            );
+            let saved = store.clone();
+            workspace.update_in(cx, |this, window, cx| {
+                this.store = Some(saved);
+                this.activate(1, window, cx);
+                // "fn main() {}": the cursor after "fn ", line 1 column 4.
+                this.editors[1].update(cx, |editor, cx| editor.select_and_center(3..3, cx));
+            });
+            cx.run_until_parked();
+            assert!(cx.simulate_close(), "a clean window closes at once");
+        }
+        let (restored, missing) = store.load().unwrap().unwrap().restorable();
+        let (workspace, cx) = workspace(restored, cx);
+        let (folder, sidebar, cursor) = workspace.read_with(cx, |this, cx| {
+            (
+                this.folder.clone(),
+                this.sidebar,
+                this.active_editor()
+                    .map(|editor| editor.read(cx).cursor_position()),
+            )
+        });
+        assert_eq!(
+            (
+                missing,
+                folder,
+                sidebar,
+                open_paths(&workspace, cx),
+                active_path(&workspace, cx),
+                cursor
+            ),
+            (
+                Vec::new(),
+                Some(dir.clone()),
+                true,
+                vec![dir.join("notes.txt"), dir.join("src/main.rs")],
+                Some(dir.join("src/main.rs")),
+                Some((1, 4))
+            )
+        );
+    }
 }

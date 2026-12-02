@@ -1095,6 +1095,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_palette_should_show_each_commands_keys(cx: &mut TestAppContext) {
+        // DESIGN A9: the palette is where a command's keys are learned.
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let (bound, _) = keymap::resolve(None);
+        let files = Files {
+            project: Arc::new(Vec::new()),
+            recent: Vec::new(),
+            listing: false,
+            folder: true,
+        };
+        let (picker, cx) =
+            cx.add_window_view(|window, cx| Picker::new(">", files, &bound, 0, window, cx));
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let keys = |wanted: Command| {
+                picker
+                    .commands
+                    .iter()
+                    .find(|(command, _)| *command == wanted)
+                    .map(|(_, keys)| keys.to_string())
+            };
+            assert_eq!(
+                keys(Command::ToggleLineComment),
+                Some(keymap::display("cmd-/"))
+            );
+            assert_eq!(keys(Command::GoToLine), Some(keymap::display("ctrl-g")));
+        });
+    }
+
+    #[gpui::test]
     fn go_to_line_should_do_nothing_with_no_file_open(cx: &mut TestAppContext) {
         let (picker, events, cx) = picker(":", Vec::new(), 0, cx);
         type_query(&picker, ":12", cx);
