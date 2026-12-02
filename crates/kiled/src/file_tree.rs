@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString, Stateful,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
+    MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString, Stateful,
     Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
     uniform_list,
 };
@@ -649,7 +649,7 @@ impl FileTree {
         cx.notify();
     }
 
-    fn render_toolbar(&self, colors: Colors, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn render_toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
         self.root.is_some().then(|| {
             div()
                 .flex()
@@ -659,22 +659,22 @@ impl FileTree {
                 .pb_1()
                 .text_size(px(12.))
                 .child(
-                    toolbar_button("tree-new-file", "New File", colors).on_click(cx.listener(
+                    toolbar_button("tree-new-file", "New File", theme).on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| this.begin_create(false, window, cx),
                     )),
                 )
                 .child(
-                    toolbar_button("tree-new-folder", "New Folder", colors).on_click(cx.listener(
+                    toolbar_button("tree-new-folder", "New Folder", theme).on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| this.begin_create(true, window, cx),
                     )),
                 )
                 .child(
-                    toolbar_button("tree-collapse", "Collapse All", colors).on_click(cx.listener(
+                    toolbar_button("tree-collapse", "Collapse All", theme).on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| this.collapse_all(window, cx),
                     )),
                 )
                 .child(
-                    toolbar_button("tree-refresh", "Refresh", colors).on_click(cx.listener(
+                    toolbar_button("tree-refresh", "Refresh", theme).on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| {
                             this.refresh(cx);
                             window.focus(&this.focus_handle);
@@ -685,21 +685,10 @@ impl FileTree {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Colors {
-    text: Hsla,
-    muted: Hsla,
-    hover: Hsla,
-    selected: Hsla,
-    accent: Hsla,
-    field: Hsla,
-    divider: Hsla,
-}
-
 fn toolbar_button(
     id: &'static str,
     label: &'static str,
-    colors: Colors,
+    theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -709,8 +698,8 @@ fn toolbar_button(
         .items_center()
         .rounded_md()
         .cursor_pointer()
-        .text_color(colors.muted)
-        .hover(move |style| style.bg(colors.hover))
+        .text_color(theme.muted)
+        .hover(move |style| style.bg(theme.hover))
         .child(label)
 }
 
@@ -723,7 +712,7 @@ fn tree_row(
     tree: Entity<FileTree>,
     selected: bool,
     is_active: bool,
-    colors: Colors,
+    theme: &Theme,
 ) -> Stateful<gpui::Div> {
     let row_path = row.path.clone();
     let row_is_dir = row.is_dir;
@@ -759,23 +748,23 @@ fn tree_row(
         .gap_1()
         .rounded_md()
         .cursor_pointer()
-        .text_color(colors.text)
-        .when(is_active, |row| row.bg(colors.selected))
-        .when(selected, |row| row.border_1().border_color(colors.accent))
-        .hover(|style| style.bg(colors.hover))
+        .text_color(theme.chrome_text)
+        .when(is_active, |row| row.bg(theme.selected))
+        .when(selected, |row| row.border_1().border_color(theme.accent))
+        .hover(|style| style.bg(theme.hover))
         .child(
             div()
                 .w(px(12.))
                 .flex_none()
                 .text_size(px(10.))
-                .text_color(colors.muted)
+                .text_color(theme.muted)
                 .child(match (row.editing, row.is_dir, row.expanded) {
                     (false, true, true) => "▾",
                     (false, true, false) => "▸",
                     _ => "",
                 }),
         )
-        .child(row_label(row, field, colors))
+        .child(row_label(row, field, theme))
         .on_mouse_down(MouseButton::Right, {
             let open_menu = open_menu.clone();
             move |event: &MouseDownEvent, window, cx| open_menu(event, window, cx)
@@ -807,7 +796,7 @@ pub(crate) fn is_control_click(event: &ClickEvent) -> bool {
 }
 
 /// A row's name, or the field it is being (re)named in.
-fn row_label(row: &Row, field: Option<Entity<TextField>>, colors: Colors) -> AnyElement {
+fn row_label(row: &Row, field: Option<Entity<TextField>>, theme: &Theme) -> AnyElement {
     match (row.editing, field) {
         (true, Some(field)) => div()
             .flex_1()
@@ -815,8 +804,8 @@ fn row_label(row: &Row, field: Option<Entity<TextField>>, colors: Colors) -> Any
             .px_1()
             .rounded_sm()
             .border_1()
-            .border_color(colors.divider)
-            .bg(colors.field)
+            .border_color(theme.divider)
+            .bg(theme.editor_bg)
             .child(field)
             .into_any_element(),
         _ => div().truncate().child(row.name.clone()).into_any_element(),
@@ -825,16 +814,7 @@ fn row_label(row: &Row, field: Option<Entity<TextField>>, colors: Colors) -> Any
 
 impl Render for FileTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
-        let colors = Colors {
-            text: theme.chrome_text,
-            muted: theme.muted,
-            hover: theme.hover,
-            selected: theme.selected,
-            accent: theme.accent,
-            field: theme.editor_bg,
-            divider: theme.divider,
-        };
+        let theme = *cx.global::<Theme>();
         let focused = self.focus_handle.is_focused(window);
         let rows = self.rows.clone();
         let selected = self.selected;
@@ -852,7 +832,7 @@ impl Render for FileTree {
                         tree.clone(),
                         focused && selected == Some(index),
                         !row.editing && active.as_ref() == Some(&row.path),
-                        colors,
+                        &theme,
                     )
                 })
                 .collect()
@@ -860,7 +840,7 @@ impl Render for FileTree {
         .track_scroll(self.scroll.clone())
         .flex_1()
         .px_1();
-        let toolbar = self.render_toolbar(colors, cx);
+        let toolbar = self.render_toolbar(&theme, cx);
         div()
             .id("file-tree-view")
             .key_context("FileTree")

@@ -16,20 +16,25 @@ use std::{
 
 use gpui::{
     AnyElement, AnyView, AnyWindowHandle, App, AsyncWindowContext, ClickEvent, ClipboardItem,
-    Context, Entity, EntityId, ExternalPaths, FocusHandle, Focusable, Hsla, KeyBinding,
-    MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point, PromptLevel,
-    ScrollHandle, SharedString, Stateful, StyleRefinement, Subscription, Task, WeakEntity, Window,
-    actions, anchored, div, prelude::*, px,
+    Context, Entity, EntityId, ExternalPaths, FocusHandle, Focusable, Hsla, MouseButton,
+    MouseDownEvent, PathPromptOptions, Pixels, Point, PromptLevel, ScrollHandle, SharedString,
+    Stateful, StyleRefinement, Subscription, Task, WeakEntity, Window, actions, div, prelude::*,
+    px,
 };
 use kiled_core::{
-    document::{AnchorId, LONG_LINE},
+    document::LONG_LINE,
     files::{self, abbreviate_home},
 };
 
 use crate::{
     config,
+    context_menu::{
+        self, ConfirmMenuItem, ContextMenu, DismissContextMenu, MenuAction, MenuItem, MenuOwner,
+        SelectNextMenuItem, SelectPreviousMenuItem,
+    },
     editor::{BLINK_INTERVAL, DiskCheck, DiskOutcome, DiskReport, Editor, EditorEvent},
     file_tree::{self, FileTree, TreeEvent},
+    history::{History, Location, remapped},
     keymap::{self, Command},
     lsp::{Lsp, LspEvent},
     picker::{Files, Picker, PickerEvent},
@@ -79,10 +84,6 @@ actions!(
         ZoomOut,
         ResetZoom,
         RestartLanguageServer,
-        DismissContextMenu,
-        SelectNextMenuItem,
-        SelectPreviousMenuItem,
-        ConfirmMenuItem,
     ]
 );
 
@@ -98,117 +99,10 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(2);
 const PROJECT_FILE_LIMIT: usize = 200_000;
 /// The folder is listed again when the window comes back, at most this often.
 const RESCAN_INTERVAL: Duration = Duration::from_secs(10);
-/// Files opened lately that Quick Open lists first.
-const RECENT_LIMIT: usize = 30;
-/// Places Back keeps; the oldest goes first. Each holds an anchor its editor maps
-/// through every edit.
-const BACK_LIMIT: usize = 100;
-
-/// The menu's width; rows are 24 px tall with 1 px of padding around the box.
 /// Notices shown at once; an older one gives way to a newer.
 const MAX_NOTICES: usize = 5;
 /// How long an info notice stays before it goes by itself.
 const INFO_NOTICE_LIFETIME: Duration = Duration::from_secs(8);
-const MENU_WIDTH: f32 = 220.;
-const MENU_ROW_HEIGHT: f32 = 24.;
-
-/// The right-click menu's keys; fixed, and live only while it is open: ↑/↓ move the
-/// highlight over the enabled rows, Enter runs the highlighted one, Escape closes it.
-pub fn bindings() -> Vec<KeyBinding> {
-    let cx = Some("ContextMenu");
-    vec![
-        KeyBinding::new("escape", DismissContextMenu, cx),
-        KeyBinding::new("down", SelectNextMenuItem, cx),
-        KeyBinding::new("up", SelectPreviousMenuItem, cx),
-        KeyBinding::new("enter", ConfirmMenuItem, cx),
-    ]
-}
-
-/// One row of a context menu.
-enum MenuItem {
-    /// An action; a click runs it (when enabled) and closes the menu.
-    Action {
-        label: &'static str,
-        enabled: bool,
-        action: MenuAction,
-    },
-    /// A grey rule between groups.
-    Separator,
-}
-
-/// What a context-menu row does.
-#[derive(Clone)]
-enum MenuAction {
-    /// Tab actions; each names the tab the menu was opened on, by id: an index would name
-    /// another tab once one closed while the menu was open.
-    CloseTab(EntityId),
-    CloseOtherTabs(EntityId),
-    CloseTabsToRight(EntityId),
-    CloseSavedTabs(EntityId),
-    CloseAllTabs,
-    /// File actions; the path the menu was opened on.
-    CopyPath(PathBuf),
-    CopyRelativePath(PathBuf),
-    RevealInFinder(PathBuf),
-    OpenFile(PathBuf),
-    NewFileIn(PathBuf),
-    NewFolderIn(PathBuf),
-    ToggleFolder(PathBuf),
-    Rename(PathBuf),
-    Trash(PathBuf),
-    /// Editor actions, run on the focused editor.
-    Cut,
-    Copy,
-    Paste,
-    SelectAll,
-}
-
-/// An open right-click menu: where it is, what it offers, and the row the keys or the
-/// pointer last picked (an enabled action's index in `items`).
-struct ContextMenu {
-    position: Point<Pixels>,
-    items: Vec<MenuItem>,
-    highlighted: Option<usize>,
-}
-
-impl ContextMenu {
-    /// The next enabled row after the highlighted one (`forward`) or before it, wrapping
-    /// around as a macOS menu does; from none, the first or the last.
-    fn step(&self, forward: bool) -> Option<usize> {
-        let count = self.items.len();
-        let enabled =
-            |index: &usize| matches!(self.items[*index], MenuItem::Action { enabled: true, .. });
-        let order: Vec<usize> = match (self.highlighted, forward) {
-            (None, true) => (0..count).collect(),
-            (None, false) => (0..count).rev().collect(),
-            (Some(at), true) => (at + 1..count).chain(0..=at).collect(),
-            (Some(at), false) => (0..at).rev().chain((at..count).rev()).collect(),
-        };
-        order.into_iter().find(enabled)
-    }
-}
-
-/// The menu's colors, copied out of the theme so the rows can be built freely.
-#[derive(Clone, Copy)]
-struct MenuColors {
-    bg: Hsla,
-    border: Hsla,
-    text: Hsla,
-    muted: Hsla,
-    selected: Hsla,
-}
-
-impl MenuColors {
-    fn of(theme: &Theme) -> Self {
-        Self {
-            bg: theme.popover_bg,
-            border: theme.divider,
-            text: theme.chrome_text,
-            muted: theme.muted,
-            selected: theme.selected,
-        }
-    }
-}
 
 /// Where asking about unsaved changes stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,25 +116,10 @@ enum Unsaved {
     Departed,
 }
 
-/// What a launch opens.
-#[derive(Clone, Debug, Default)]
-pub struct Launch {
-    pub folder: Option<PathBuf>,
-    pub files: Vec<SavedFile>,
-    pub active: usize,
-    pub sidebar: bool,
-}
-
-/// A place Back and Forward return to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Location {
-    path: PathBuf,
-    /// Where it was when filed, or when its tab closed.
-    offset: usize,
-    /// While its tab is open: the editor, and an anchor in its text that edits made since
-    /// (above it, say) carry along. Released when the location is dropped.
-    anchor: Option<(EntityId, AnchorId)>,
-}
+/// What a launch opens: the folder, the files, which one is active and whether the sidebar
+/// shows, as a session has them. The window's frame is not read here: the window is
+/// already open with it.
+pub type Launch = Session;
 
 /// Where listing the folder's files for Quick Open stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,44 +188,6 @@ struct Notice {
     config: bool,
 }
 
-/// Theme colors copied out so `cx` stays free for listeners while rendering.
-#[derive(Clone, Copy)]
-struct Chrome {
-    editor_bg: Hsla,
-    sidebar_bg: Hsla,
-    bar_bg: Hsla,
-    tab_bg: Hsla,
-    tab_hover_bg: Hsla,
-    text: Hsla,
-    muted: Hsla,
-    hover: Hsla,
-    accent: Hsla,
-    failure: Hsla,
-    warning: Hsla,
-    divider: Hsla,
-    banner: Hsla,
-}
-
-impl Chrome {
-    fn of(theme: &Theme) -> Self {
-        Self {
-            editor_bg: theme.editor_bg,
-            sidebar_bg: theme.sidebar_bg,
-            bar_bg: theme.chrome_bg,
-            tab_bg: theme.tab_bg,
-            tab_hover_bg: theme.tab_hover_bg,
-            text: theme.chrome_text,
-            muted: theme.muted,
-            hover: theme.hover,
-            accent: theme.accent,
-            failure: theme.failure,
-            warning: theme.warning,
-            divider: theme.divider,
-            banner: theme.banner_bg,
-        }
-    }
-}
-
 pub struct Workspace {
     focus_handle: FocusHandle,
     folder: Option<PathBuf>,
@@ -356,9 +197,8 @@ pub struct Workspace {
     active: Option<usize>,
     /// The tab strip's scroll, to bring the active tab into view.
     tab_scroll: ScrollHandle,
-    /// Files of closed editors, the latest last, for Reopen Closed Editor.
-    closed: Vec<PathBuf>,
     picker: Option<Entity<Picker>>,
+    picker_subscription: Option<Subscription>,
     /// The folder's files for Quick Open, relative to it.
     project_files: Arc<Vec<PathBuf>>,
     files_task: Option<Task<()>>,
@@ -375,15 +215,14 @@ pub struct Workspace {
     /// Disk checks finished, to show that one asked for during another waits for it.
     #[cfg(test)]
     disk_checks: usize,
-    /// Files opened lately, the latest first, for Quick Open.
-    recent: Vec<PathBuf>,
+    /// Back and Forward, the files opened lately (Quick Open) and those of closed tabs
+    /// (Reopen Closed Editor).
+    history: History,
     sidebar: bool,
     /// The oldest first, at most [`MAX_NOTICES`].
     notices: Vec<Notice>,
     next_notice: u64,
     config: config::Stamp,
-    back: Vec<Location>,
-    forward: Vec<Location>,
     next_untitled: u32,
     store: Option<Store>,
     save_task: Option<Task<()>>,
@@ -485,8 +324,8 @@ impl Workspace {
             lsp,
             editors: Vec::new(),
             active: None,
-            closed: Vec::new(),
             picker: None,
+            picker_subscription: None,
             project_files: Arc::new(Vec::new()),
             files_task: None,
             listing: Listing::Never,
@@ -497,13 +336,11 @@ impl Workspace {
             disk_again: None,
             #[cfg(test)]
             disk_checks: 0,
-            recent: Vec::new(),
+            history: History::default(),
             sidebar: launch.sidebar,
             notices: Vec::new(),
             next_notice: 0,
             config: config::stamp(),
-            back: Vec::new(),
-            forward: Vec::new(),
             next_untitled: 1,
             store: None,
             save_task: None,
@@ -671,16 +508,7 @@ impl Workspace {
                 });
             }
         }
-        for path in self.recent.iter_mut().chain(&mut self.closed) {
-            if let Some(moved) = remapped(path, from, &to) {
-                *path = moved;
-            }
-        }
-        for location in self.back.iter_mut().chain(&mut self.forward) {
-            if let Some(moved) = remapped(&location.path, from, &to) {
-                location.path = moved;
-            }
-        }
+        self.history.remap(from, &to);
         self.refresh_files(cx);
         let active = self
             .active_editor()
@@ -762,13 +590,7 @@ impl Workspace {
                 }
                 // `remove_editor` files what it closed under Reopen Closed Editor; a
                 // trashed path doesn't belong there, nor in the other histories.
-                this.recent.retain(|recent| !recent.starts_with(&path));
-                this.closed.retain(|closed| !closed.starts_with(&path));
-                // Their editors were closed just now, and the anchors went with them.
-                this.back
-                    .retain(|location| !location.path.starts_with(&path));
-                this.forward
-                    .retain(|location| !location.path.starts_with(&path));
+                this.history.forget(&path);
                 this.refresh_files(cx);
                 this.schedule_save(cx);
                 cx.notify();
@@ -881,10 +703,8 @@ impl Workspace {
         self.editor_subscriptions
             .insert(editor.entity_id(), subscription);
         // Opened but not yet in front (the last session's files): the least recent.
-        if let Some(path) = editor.read(cx).path()
-            && !self.recent.iter().any(|recent| recent == path)
-        {
-            self.recent.push(path.to_owned());
+        if let Some(path) = editor.read(cx).path() {
+            self.history.opened(path);
         }
         let index = self.active.map_or(self.editors.len(), |active| active + 1);
         self.editors.insert(index, editor);
@@ -906,9 +726,7 @@ impl Workspace {
         self.tab_scroll.scroll_to_item(index);
         let path = editor.read(cx).path().map(Path::to_owned);
         if let Some(path) = &path {
-            self.recent.retain(|recent| recent != path);
-            self.recent.insert(0, path.clone());
-            self.recent.truncate(RECENT_LIMIT);
+            self.history.visit(path);
         }
         self.tree
             .update(cx, |tree, cx| tree.reveal(path.as_deref(), cx));
@@ -1098,17 +916,12 @@ impl Workspace {
         let editor = self.editors.remove(index);
         self.editor_subscriptions.remove(&editor.entity_id());
         // Its anchors go with its text: Back and Forward keep where they had got to.
-        for location in self.back.iter_mut().chain(&mut self.forward) {
-            if let Some((id, anchor)) = location.anchor
-                && id == editor.entity_id()
-            {
-                location.offset = editor.read(cx).resolve(anchor).unwrap_or(location.offset);
-                location.anchor = None;
-            }
-        }
+        let text = editor.read(cx);
+        self.history
+            .detach(editor.entity_id(), |anchor| text.resolve(anchor));
         editor.update(cx, |editor, cx| {
             if let Some(path) = editor.path() {
-                self.closed.push(path.to_owned());
+                self.history.closed(path);
             }
             editor.detach_server(cx);
         });
@@ -1169,30 +982,43 @@ impl Workspace {
         });
     }
 
-    fn close_other_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self.active_editor().cloned() else {
+    /// Closes every editor but `index` (the active one, or the tab the menu was opened
+    /// on), asking first.
+    fn close_other_editors(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(keep) = self.editors.get(index).map(Entity::entity_id) else {
             return;
         };
         let targets: Vec<Entity<Editor>> = self
             .editors
             .iter()
-            .filter(|editor| editor.entity_id() != active.entity_id())
+            .filter(|editor| editor.entity_id() != keep)
             .cloned()
             .collect();
-        self.close_editors(targets, Some(active.entity_id()), window, cx);
+        self.close_editors(targets, Some(keep), window, cx);
     }
 
-    fn close_editors_to_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self.active else {
-            return;
-        };
-        let keep = self.editors.get(active).map(Entity::entity_id);
-        let targets: Vec<Entity<Editor>> = self.editors.iter().skip(active + 1).cloned().collect();
+    /// Closes the editors to `index`'s right, keeping that tab in front.
+    fn close_editors_to_right(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keep = self.editors.get(index).map(Entity::entity_id);
+        let targets: Vec<Entity<Editor>> = self.editors.iter().skip(index + 1).cloned().collect();
         self.close_editors(targets, keep, window, cx);
     }
 
-    fn close_saved_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let keep = self.active_editor().map(Entity::entity_id);
+    /// Closes every saved editor; the tab at `keep` stays in front if it survives it.
+    fn close_saved_editors(
+        &mut self,
+        keep: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keep = keep
+            .and_then(|index| self.editors.get(index))
+            .map(Entity::entity_id);
         let targets: Vec<Entity<Editor>> = self
             .editors
             .iter()
@@ -1200,6 +1026,12 @@ impl Workspace {
             .cloned()
             .collect();
         self.close_editors(targets, keep, window, cx);
+    }
+
+    /// Closes every editor, asking about unsaved changes first.
+    fn close_all_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editors = self.editors.clone();
+        self.confirm_unsaved(editors, window, cx, Workspace::remove_all);
     }
 
     /// Closes every editor without asking: the caller has dealt with unsaved changes.
@@ -1422,67 +1254,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.context_menu_prev_focus = window.focused(cx);
-        self.context_menu = Some(ContextMenu {
-            position,
-            items,
-            highlighted: None,
-        });
+        self.context_menu = Some(ContextMenu::new(position, items));
         window.focus(&self.context_menu_focus);
-        cx.notify();
-    }
-
-    /// ↑/↓ in the open menu: the highlight moves to the previous or next enabled row.
-    fn step_context_menu(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if let Some(menu) = &mut self.context_menu {
-            menu.highlighted = menu.step(forward);
-            cx.notify();
-        }
-    }
-
-    /// The pointer over a row highlights it, so the keys go on from where it is.
-    fn highlight_context_menu(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(menu) = &mut self.context_menu
-            && menu.highlighted != Some(index)
-        {
-            menu.highlighted = Some(index);
-            cx.notify();
-        }
-    }
-
-    fn unhighlight_context_menu(&mut self, cx: &mut Context<Self>) {
-        if let Some(menu) = &mut self.context_menu
-            && menu.highlighted.take().is_some()
-        {
-            cx.notify();
-        }
-    }
-
-    /// Enter in the open menu: runs the highlighted row, as a click on it would.
-    fn confirm_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let action = self.context_menu.as_ref().and_then(|menu| {
-            match menu.items.get(menu.highlighted?)? {
-                MenuItem::Action {
-                    enabled: true,
-                    action,
-                    ..
-                } => Some(action.clone()),
-                _ => None,
-            }
-        });
-        let Some(action) = action else {
-            return;
-        };
-        self.hide_context_menu(window, cx);
-        self.run_menu_action(action, window, cx);
-    }
-
-    /// Closes the menu and gives the focus back to whatever had it before.
-    fn hide_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some()
-            && let Some(prev) = self.context_menu_prev_focus.take()
-        {
-            window.focus(&prev);
-        }
         cx.notify();
     }
 
@@ -1505,11 +1278,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|folder| path.starts_with(folder))
         });
-        let item = |label, enabled, action| MenuItem::Action {
-            label,
-            enabled,
-            action,
-        };
+        let item = MenuItem::action;
         let items = vec![
             item("Close", true, MenuAction::CloseTab(id)),
             item("Close Others", count > 1, MenuAction::CloseOtherTabs(id)),
@@ -1563,11 +1332,7 @@ impl Workspace {
             .folder
             .as_ref()
             .is_some_and(|folder| path.starts_with(folder));
-        let item = |label, enabled, action| MenuItem::Action {
-            label,
-            enabled,
-            action,
-        };
+        let item = MenuItem::action;
         let mut items: Vec<MenuItem> = Vec::new();
         if is_dir {
             items.extend([
@@ -1612,11 +1377,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let item = |label, enabled, action| MenuItem::Action {
-            label,
-            enabled,
-            action,
-        };
+        let item = MenuItem::action;
         let items = vec![
             item("Cut", true, MenuAction::Cut),
             item("Copy", true, MenuAction::Copy),
@@ -1625,114 +1386,6 @@ impl Workspace {
             item("Select All", true, MenuAction::SelectAll),
         ];
         self.show_context_menu(position, items, window, cx);
-    }
-
-    fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
-        // The tab the menu was opened on, where it is now; gone, its actions do nothing.
-        let tab = |this: &Self, id: EntityId| {
-            this.editors
-                .iter()
-                .position(|editor| editor.entity_id() == id)
-        };
-        match action {
-            MenuAction::CloseTab(id) => {
-                if let Some(index) = tab(self, id) {
-                    self.close_editor_at(index, window, cx);
-                }
-            }
-            MenuAction::CloseOtherTabs(id) => {
-                if let Some(index) = tab(self, id) {
-                    self.close_other_editors_from(index, window, cx);
-                }
-            }
-            MenuAction::CloseTabsToRight(id) => {
-                if let Some(index) = tab(self, id) {
-                    self.close_editors_to_right_from(index, window, cx);
-                }
-            }
-            MenuAction::CloseSavedTabs(id) => {
-                if let Some(index) = tab(self, id) {
-                    self.close_saved_editors_keeping(index, window, cx);
-                }
-            }
-            MenuAction::CloseAllTabs => {
-                let editors = self.editors.clone();
-                self.confirm_unsaved(editors, window, cx, Workspace::remove_all);
-            }
-            MenuAction::CopyPath(path) => self.copy_path_of(&path, false, cx),
-            MenuAction::CopyRelativePath(path) => self.copy_path_of(&path, true, cx),
-            MenuAction::RevealInFinder(path) => self.reveal_in_finder_of(&path, cx),
-            MenuAction::OpenFile(path) => {
-                self.open_path(&path, true, window, cx);
-            }
-            MenuAction::NewFileIn(dir) => self.tree.update(cx, |tree, cx| {
-                tree.begin_create_in(&dir, false, window, cx);
-            }),
-            MenuAction::NewFolderIn(dir) => self.tree.update(cx, |tree, cx| {
-                tree.begin_create_in(&dir, true, window, cx);
-            }),
-            MenuAction::ToggleFolder(path) => self.tree.update(cx, |tree, cx| {
-                tree.toggle_expanded(&path, cx);
-            }),
-            MenuAction::Rename(path) => self.tree.update(cx, |tree, cx| {
-                tree.begin_rename_at(&path, window, cx);
-            }),
-            MenuAction::Trash(path) => self.trash_entry(path, window, cx),
-            MenuAction::Cut => window.dispatch_action(Box::new(crate::editor::Cut), cx),
-            MenuAction::Copy => window.dispatch_action(Box::new(crate::editor::Copy), cx),
-            MenuAction::Paste => window.dispatch_action(Box::new(crate::editor::Paste), cx),
-            MenuAction::SelectAll => {
-                window.dispatch_action(Box::new(crate::editor::SelectAll), cx);
-            }
-        }
-    }
-
-    /// Closes every editor but `index` (the tab the menu was opened on), asking first.
-    fn close_other_editors_from(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(keep) = self.editors.get(index).map(Entity::entity_id) else {
-            return;
-        };
-        let targets: Vec<Entity<Editor>> = self
-            .editors
-            .iter()
-            .filter(|editor| editor.entity_id() != keep)
-            .cloned()
-            .collect();
-        self.close_editors(targets, Some(keep), window, cx);
-    }
-
-    /// Closes the editors to `index`'s right, keeping the clicked tab in front.
-    fn close_editors_to_right_from(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let keep = self.editors.get(index).map(Entity::entity_id);
-        let targets: Vec<Entity<Editor>> = self.editors.iter().skip(index + 1).cloned().collect();
-        self.close_editors(targets, keep, window, cx);
-    }
-
-    /// Closes every saved editor; the clicked tab stays in front if it survives it.
-    fn close_saved_editors_keeping(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let keep = self.editors.get(index).map(Entity::entity_id);
-        let targets: Vec<Entity<Editor>> = self
-            .editors
-            .iter()
-            .filter(|editor| !editor.read(cx).is_dirty())
-            .cloned()
-            .collect();
-        self.close_editors(targets, keep, window, cx);
     }
 
     /// Puts the file in front back as it is on disk, as one undoable step.
@@ -2129,9 +1782,7 @@ impl Workspace {
             this.remove_all(window, cx);
             this.lsp.update(cx, Lsp::stop_all);
             // The editors are gone, and their anchors with them.
-            this.back.clear();
-            this.forward.clear();
-            this.recent.clear();
+            this.history.clear_navigation();
             this.set_folder(Some(folder), cx);
             this.sidebar = true;
             open_files(this, window, cx);
@@ -2139,7 +1790,7 @@ impl Workspace {
     }
 
     fn reopen_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        while let Some(path) = self.closed.pop() {
+        while let Some(path) = self.history.pop_closed() {
             if self.editor_for(&path, cx).is_none() && path.exists() {
                 self.open_path(&path, true, window, cx);
                 return;
@@ -2187,9 +1838,7 @@ impl Workspace {
             .map_or(0, |editor| editor.read(cx).document().rope().len_lines());
         self.picker_prev_focus = window.focused(cx);
         let picker = cx.new(|cx| Picker::new(prefix, files, &table, lines, window, cx));
-        let subscription = cx.subscribe_in(&picker, window, Self::on_picker_event);
-        self.editor_subscriptions
-            .insert(picker.entity_id(), subscription);
+        self.picker_subscription = Some(cx.subscribe_in(&picker, window, Self::on_picker_event));
         window.focus(&picker.focus_handle(cx));
         self.picker = Some(picker);
         cx.notify();
@@ -2204,7 +1853,7 @@ impl Workspace {
         let Some(picker) = self.picker.take() else {
             return;
         };
-        self.editor_subscriptions.remove(&picker.entity_id());
+        self.picker_subscription = None;
         let own = picker.focus_handle(cx);
         // A menu opened over the picker gives focus back to the editor, not to the field
         // that is now gone.
@@ -2247,7 +1896,8 @@ impl Workspace {
             .active_editor()
             .and_then(|editor| editor.read(cx).path().map(Path::to_owned));
         let recent = self
-            .recent
+            .history
+            .recent()
             .iter()
             .filter(|path| Some(*path) != front.as_ref() && path.is_file())
             .map(|path| match &self.folder {
@@ -2348,47 +1998,29 @@ impl Workspace {
         }
     }
 
-    /// Files `location` for Back, letting the oldest go past [`BACK_LIMIT`].
+    /// Files `location` for Back, releasing the oldest that it lets go.
     fn push_back(&mut self, location: Location, cx: &mut App) {
-        self.back.push(location);
-        let over = self.back.len().saturating_sub(BACK_LIMIT);
-        let kept = self.back.split_off(over);
-        for location in std::mem::replace(&mut self.back, kept) {
+        for location in self.history.push_back(location) {
             self.release_location(&location, cx);
-        }
-    }
-
-    /// Back and Forward places in `editor` follow it to `path`, where Save As put it:
-    /// once its tab closes, they are reached by path.
-    fn follow_save_as(&mut self, editor: EntityId, path: &Path) {
-        for location in self.back.iter_mut().chain(&mut self.forward) {
-            if location.anchor.is_some_and(|(id, _)| id == editor) {
-                path.clone_into(&mut location.path);
-            }
         }
     }
 
     /// A new jump drops what Forward had.
     fn clear_forward(&mut self, cx: &mut App) {
-        for location in std::mem::take(&mut self.forward) {
+        for location in self.history.clear_forward() {
             self.release_location(&location, cx);
         }
     }
 
     fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let target = if back {
-            self.back.pop()
-        } else {
-            self.forward.pop()
-        };
-        let Some(target) = target else {
+        let Some(target) = self.history.pop(back) else {
             return;
         };
         let offset = self.location_offset(&target, cx);
         self.release_location(&target, cx);
         if let Some(here) = self.location(cx) {
             if back {
-                self.forward.push(here);
+                self.history.push_forward(here);
             } else {
                 self.push_back(here, cx);
             }
@@ -2546,7 +2178,7 @@ async fn save_as(
         })
         .ok();
     if matches!(saved, Some(Ok(()))) {
-        let _ = this.update(cx, |this, _| this.follow_save_as(saving, &path));
+        let _ = this.update(cx, |this, _| this.history.follow_save_as(saving, &path));
     }
     if let Some(other) = other {
         let _ = this.update_in(cx, |this, window, cx| {
@@ -2577,7 +2209,11 @@ fn report(
             let _ = this.update(cx, |this, cx| this.push_notice(err, Level::Error, cx));
             false
         }
-        Err(_) => false,
+        // The editor is gone: nothing to show the outcome in.
+        Err(err) => {
+            log::warn!("saving a closed editor: {err:#}");
+            false
+        }
     }
 }
 
@@ -2655,15 +2291,6 @@ impl FileIdentity {
     fn is_known(&self) -> bool {
         *self != Self::Unknown
     }
-}
-
-/// Where `path` went when `from` was renamed to `to`: itself renamed, or carried along
-/// in a renamed folder. `None` when the rename doesn't touch it.
-fn remapped(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
-    if path == from {
-        return Some(to.to_owned());
-    }
-    path.strip_prefix(from).ok().map(|rest| to.join(rest))
 }
 
 /// Answers a quit the system asks for (vendor/gpui/KIL.md): `true` quits now; `false` holds
@@ -2824,9 +2451,9 @@ impl Workspace {
             right_of_active: self
                 .active
                 .is_some_and(|active| active + 1 < self.editors.len()),
-            closed: !self.closed.is_empty(),
-            back: !self.back.is_empty(),
-            forward: !self.forward.is_empty(),
+            closed: self.history.has_closed(),
+            back: self.history.can_go_back(),
+            forward: self.history.can_go_forward(),
         }
     }
 }
@@ -2856,13 +2483,14 @@ fn bind_targeted(
     })
     .when(targets.tabs > 0, |root| {
         root.on_action(cx.listener(|this, _: &CloseAllEditors, window, cx| {
-            let editors = this.editors.clone();
-            this.confirm_unsaved(editors, window, cx, Workspace::remove_all);
+            this.close_all_editors(window, cx);
         }))
     })
     .when(targets.tabs > 1, |root| {
         root.on_action(cx.listener(|this, _: &CloseOtherEditors, window, cx| {
-            this.close_other_editors(window, cx);
+            if let Some(active) = this.active {
+                this.close_other_editors(active, window, cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &NextEditor, window, cx| this.cycle(true, window, cx)))
         .on_action(
@@ -2871,12 +2499,14 @@ fn bind_targeted(
     })
     .when(targets.right_of_active, |root| {
         root.on_action(cx.listener(|this, _: &CloseEditorsToRight, window, cx| {
-            this.close_editors_to_right(window, cx);
+            if let Some(active) = this.active {
+                this.close_editors_to_right(active, window, cx);
+            }
         }))
     })
     .when(targets.any_clean, |root| {
         root.on_action(cx.listener(|this, _: &CloseSavedEditors, window, cx| {
-            this.close_saved_editors(window, cx);
+            this.close_saved_editors(this.active, window, cx);
         }))
     })
     .when(targets.closed, |root| {
@@ -2947,7 +2577,7 @@ fn bind_actions(
 }
 
 impl Workspace {
-    fn render_sidebar(&self, chrome: Chrome, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let header = self.folder.as_ref().map(|folder| {
             folder
                 .file_name()
@@ -2975,7 +2605,7 @@ impl Workspace {
                 .flex_col()
                 .gap_2()
                 .text_size(px(12.))
-                .text_color(chrome.muted)
+                .text_color(theme.muted)
                 .child("No folder open.")
                 .child(
                     div()
@@ -2986,8 +2616,8 @@ impl Workspace {
                         .items_center()
                         .justify_center()
                         .rounded_md()
-                        .bg(chrome.accent)
-                        .text_color(chrome.editor_bg)
+                        .bg(theme.accent)
+                        .text_color(theme.editor_bg)
                         .cursor_pointer()
                         .child("Open Folder…")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -3002,9 +2632,9 @@ impl Workspace {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(chrome.sidebar_bg)
+            .bg(theme.sidebar_bg)
             .border_r_1()
-            .border_color(chrome.divider)
+            .border_color(theme.divider)
             .child(title_strip("sidebar-titlebar").h(px(TOP_BAR)).flex_none())
             .children(header.map(|header| {
                 keeps_focus(div())
@@ -3014,13 +2644,13 @@ impl Workspace {
                     .items_center()
                     .text_size(px(11.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(chrome.text)
+                    .text_color(theme.chrome_text)
                     .child(header)
             }))
             .child(body)
     }
 
-    fn render_tabs(&self, chrome: Chrome, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let folders = tab_folders(
             &self
                 .editors
@@ -3037,7 +2667,7 @@ impl Workspace {
             .enumerate()
             .map(|(index, editor)| {
                 let folder = folders.get(index).cloned().flatten();
-                self.tab(index, editor, folder, chrome, cx)
+                self.tab(index, editor, folder, theme, cx)
             })
             .collect();
         // The gaps between and around the tabs leave the keys with the editor.
@@ -3045,7 +2675,7 @@ impl Workspace {
             .h(px(TOP_BAR))
             .flex_none()
             .flex()
-            .bg(chrome.bar_bg)
+            .bg(theme.chrome_bg)
             .when(!self.sidebar, |bar| {
                 bar.child(
                     title_strip("tab-bar-lights")
@@ -3053,7 +2683,7 @@ impl Workspace {
                         .h_full()
                         .flex_none()
                         .border_b_1()
-                        .border_color(chrome.divider),
+                        .border_color(theme.divider),
                 )
             })
             .child(
@@ -3070,7 +2700,7 @@ impl Workspace {
                     .flex_1()
                     .h_full()
                     .border_b_1()
-                    .border_color(chrome.divider),
+                    .border_color(theme.divider),
             )
     }
 
@@ -3082,7 +2712,7 @@ impl Workspace {
         index: usize,
         editor: &Entity<Editor>,
         folder: Option<SharedString>,
-        chrome: Chrome,
+        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (title, dirty, path) = {
@@ -3092,7 +2722,7 @@ impl Workspace {
             (editor.title(), editor.is_dirty(), path)
         };
         let active = Some(index) == self.active;
-        let close = Self::close_button(index, dirty, active, chrome, cx);
+        let close = Self::close_button(index, dirty, active, theme, cx);
         div()
             .id(("tab", index))
             .group("tab")
@@ -3107,17 +2737,17 @@ impl Workspace {
             .items_center()
             .gap_2()
             .border_r_1()
-            .border_color(chrome.divider)
+            .border_color(theme.divider)
             .text_size(px(12.5))
             .cursor_pointer()
             .when(active, |tab| {
-                tab.bg(chrome.editor_bg).text_color(chrome.text)
+                tab.bg(theme.editor_bg).text_color(theme.chrome_text)
             })
             .when(!active, |tab| {
-                tab.bg(chrome.tab_bg)
+                tab.bg(theme.tab_bg)
                     .border_b_1()
-                    .text_color(chrome.muted)
-                    .hover(|style| style.bg(chrome.tab_hover_bg).text_color(chrome.text))
+                    .text_color(theme.muted)
+                    .hover(|style| style.bg(theme.tab_hover_bg).text_color(theme.chrome_text))
             })
             .on_mouse_down(
                 MouseButton::Middle,
@@ -3160,7 +2790,7 @@ impl Workspace {
                         .left_0()
                         .right_0()
                         .h(px(2.))
-                        .bg(chrome.accent),
+                        .bg(theme.accent),
                 )
             })
             .child(div().min_w_0().truncate().child(title))
@@ -3169,9 +2799,9 @@ impl Workspace {
                     div()
                         .flex_none()
                         .text_size(px(11.))
-                        .text_color(chrome.muted)
+                        .text_color(theme.muted)
                         // Full contrast on a hovered tab, as its title has.
-                        .group_hover("tab", |style| style.text_color(chrome.text))
+                        .group_hover("tab", |style| style.text_color(theme.chrome_text))
                         .child(folder),
                 )
             })
@@ -3186,7 +2816,7 @@ impl Workspace {
         index: usize,
         dirty: bool,
         active: bool,
-        chrome: Chrome,
+        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
         let resting = active && !dirty;
@@ -3200,8 +2830,8 @@ impl Workspace {
             .justify_center()
             .rounded_sm()
             .text_size(px(12.))
-            .text_color(chrome.muted)
-            .hover(|style| style.bg(chrome.hover).text_color(chrome.text))
+            .text_color(theme.muted)
+            .hover(|style| style.bg(theme.hover).text_color(theme.chrome_text))
             .child(
                 div()
                     .when(!resting, |cross| {
@@ -3219,7 +2849,7 @@ impl Workspace {
                         .top(px(4.))
                         .size(px(8.))
                         .rounded_full()
-                        .bg(chrome.muted)
+                        .bg(theme.muted)
                         .group_hover("tab", |style| style.opacity(0.)),
                 )
             })
@@ -3229,12 +2859,12 @@ impl Workspace {
             }))
     }
 
-    fn render_status(&self, chrome: Chrome, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_status(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let mut left: Vec<AnyElement> = Vec::new();
         let mut right: Vec<AnyElement> = Vec::new();
         if let Some(entity) = self.active_editor() {
             let editor = entity.read(cx);
-            left.push(problems(editor.problem_counts(), entity.clone(), chrome));
+            left.push(problems(editor.problem_counts(), entity.clone(), theme));
             if let Some((status, failed)) = editor
                 .server
                 .and_then(|server| self.lsp.read(cx).status(server))
@@ -3243,7 +2873,7 @@ impl Workspace {
                     div()
                         .max_w(px(520.))
                         .truncate()
-                        .text_color(if failed { chrome.failure } else { chrome.muted })
+                        .text_color(if failed { theme.failure } else { theme.muted })
                         .child(status)
                         .into_any_element(),
                 );
@@ -3251,7 +2881,7 @@ impl Workspace {
             if let Some(message) = &editor.message {
                 left.push(
                     div()
-                        .text_color(chrome.text)
+                        .text_color(theme.chrome_text)
                         .child(message.clone())
                         .into_any_element(),
                 );
@@ -3291,11 +2921,11 @@ impl Workspace {
             .items_center()
             .justify_between()
             .gap_4()
-            .bg(chrome.bar_bg)
+            .bg(theme.chrome_bg)
             .border_t_1()
-            .border_color(chrome.divider)
+            .border_color(theme.divider)
             .text_size(px(11.5))
-            .text_color(chrome.muted)
+            .text_color(theme.muted)
             .child(div().flex().items_center().gap_4().min_w_0().children(left))
             .child(
                 div()
@@ -3307,37 +2937,12 @@ impl Workspace {
             )
     }
 
-    /// The open right-click menu over a full-window layer: a click outside the menu
-    /// closes it, and while it is open the layer owns the keys, so Escape closes it too.
     fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
-        Some(
-            div()
-                .id("context-menu-layer")
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .key_context("ContextMenu")
-                .track_focus(&self.context_menu_focus)
-                // Nothing under the menu sees the pointer: not hover, and not the release of
-                // the control-click that opened it.
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| this.hide_context_menu(window, cx)),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, window, cx| this.hide_context_menu(window, cx)),
-                )
-                .child(context_menu_popover(menu, cx))
-                .into_any_element(),
-        )
+        Some(context_menu::render(menu, &self.context_menu_focus, cx))
     }
 
-    fn render_empty(chrome: Chrome, cx: &App) -> impl IntoElement {
+    fn render_empty(theme: &Theme, cx: &App) -> impl IntoElement {
         // Resolved when the config was applied: no reading keymap.toml while drawing.
         let table = config::keymap_table(cx);
         let row = |command: Command| {
@@ -3349,8 +2954,8 @@ impl Workspace {
                 .w(px(300.))
                 .flex()
                 .justify_between()
-                .child(div().text_color(chrome.muted).child(command.title()))
-                .child(div().text_color(chrome.text).child(keys))
+                .child(div().text_color(theme.muted).child(command.title()))
+                .child(div().text_color(theme.chrome_text).child(keys))
         };
         div()
             .size_full()
@@ -3365,7 +2970,7 @@ impl Workspace {
                     .pb_4()
                     .text_size(px(28.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(chrome.muted.opacity(0.6))
+                    .text_color(theme.muted.opacity(0.6))
                     .child("Kiled"),
             )
             .child(row(Command::Open))
@@ -3417,11 +3022,11 @@ impl Render for Tooltip {
 fn problems(
     (errors, warnings): (usize, usize),
     editor: Entity<Editor>,
-    chrome: Chrome,
+    theme: &Theme,
 ) -> AnyElement {
     let count = |count: usize, symbol: &str, color: Hsla| {
         div()
-            .text_color(if count > 0 { color } else { chrome.muted })
+            .text_color(if count > 0 { color } else { theme.muted })
             .child(format!("{symbol} {count}"))
     };
     div()
@@ -3429,8 +3034,8 @@ fn problems(
         .flex()
         .gap_2()
         .cursor_pointer()
-        .child(count(errors, "⊗", chrome.failure))
-        .child(count(warnings, "⚠", chrome.warning))
+        .child(count(errors, "⊗", theme.failure))
+        .child(count(warnings, "⚠", theme.warning))
         // Sent to the editor itself: an action dispatched from here would start wherever the
         // focus is, and may never reach it.
         .on_click(move |_: &ClickEvent, window, cx| {
@@ -3454,82 +3059,6 @@ fn title_strip(id: &'static str) -> Stateful<gpui::Div> {
 /// rather than letting the window's root take it from the editor.
 fn keeps_focus<E: InteractiveElement>(element: E) -> E {
     element.on_any_mouse_down(|_, window, _| window.prevent_default())
-}
-
-/// Draws the open context menu at its position, above everything else in the window.
-fn context_menu_popover(menu: &ContextMenu, cx: &mut Context<Workspace>) -> AnyElement {
-    let colors = MenuColors::of(cx.global::<Theme>());
-    let body = div()
-        .id("context-menu")
-        .debug_selector(|| "context-menu".to_owned())
-        .w(px(MENU_WIDTH))
-        .p_1()
-        .rounded_md()
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.bg)
-        .shadow_lg()
-        .text_size(px(12.5))
-        // The pointer leaving takes the highlight with it: Enter then runs nothing it left.
-        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-            if !hovered {
-                this.unhighlight_context_menu(cx);
-            }
-        }))
-        // Clicks land on the rows, not on the dismiss layer behind the menu.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .children(
-            menu.items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| match item {
-                    MenuItem::Separator => {
-                        div().h(px(1.)).my_1().bg(colors.border).into_any_element()
-                    }
-                    MenuItem::Action {
-                        label,
-                        enabled,
-                        action,
-                    } => {
-                        let action = action.clone();
-                        let enabled = *enabled;
-                        // One highlight for keys and pointer alike: a hover style of its
-                        // own would light a second row once ↑/↓ moved away from it.
-                        let highlighted = enabled && menu.highlighted == Some(index);
-                        div()
-                            .id(("context-menu-item", index))
-                            .debug_selector(move || format!("context-menu-item-{index}"))
-                            .h(px(MENU_ROW_HEIGHT))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded_sm()
-                            .text_color(if enabled { colors.text } else { colors.muted })
-                            .when(highlighted, |row| row.bg(colors.selected))
-                            .when(enabled, |row| {
-                                row.cursor_pointer().on_mouse_move(cx.listener(
-                                    move |this, _: &MouseMoveEvent, _, cx| {
-                                        this.highlight_context_menu(index, cx);
-                                    },
-                                ))
-                            })
-                            .child(*label)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.hide_context_menu(window, cx);
-                                if enabled {
-                                    this.run_menu_action(action.clone(), window, cx);
-                                }
-                            }))
-                            .into_any_element()
-                    }
-                }),
-        );
-    anchored()
-        .position(menu.position)
-        .child(body)
-        .into_any_element()
 }
 
 impl Workspace {
@@ -3559,7 +3088,7 @@ impl Workspace {
 impl Workspace {
     /// The notices, newest at the bottom, over the editor's bottom right corner: clear of
     /// the find bar at its top, and above the status bar.
-    fn render_notices(&self, chrome: Chrome, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+    fn render_notices(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         keeps_focus(div().id("notices"))
             .absolute()
             .bottom(px(STATUS_BAR + 10.))
@@ -3572,20 +3101,20 @@ impl Workspace {
             .children(self.notices.iter().map(|notice| {
                 let id = notice.id;
                 let color = match notice.level {
-                    Level::Info => chrome.accent,
-                    Level::Warning => chrome.warning,
-                    Level::Error => chrome.failure,
+                    Level::Info => theme.accent,
+                    Level::Warning => theme.warning,
+                    Level::Error => theme.failure,
                 };
                 div()
                     .debug_selector(move || format!("notice-{id}"))
                     .flex()
                     .rounded_md()
                     .overflow_hidden()
-                    .bg(chrome.banner)
+                    .bg(theme.banner_bg)
                     .border_1()
-                    .border_color(chrome.divider)
+                    .border_color(theme.divider)
                     .text_size(px(12.))
-                    .text_color(chrome.text)
+                    .text_color(theme.chrome_text)
                     .child(div().w(px(3.)).flex_none().bg(color))
                     .child(
                         div()
@@ -3607,14 +3136,86 @@ impl Workspace {
                             .justify_center()
                             .rounded_sm()
                             .cursor_pointer()
-                            .text_color(chrome.muted)
-                            .hover(|style| style.bg(chrome.hover).text_color(chrome.text))
+                            .text_color(theme.muted)
+                            .hover(|style| style.bg(theme.hover).text_color(theme.chrome_text))
                             .child("×")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.dismiss_notice(id, cx);
                             })),
                     )
             }))
+    }
+}
+
+impl MenuOwner for Workspace {
+    fn context_menu_mut(&mut self) -> Option<&mut ContextMenu> {
+        self.context_menu.as_mut()
+    }
+
+    fn hide_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some()
+            && let Some(prev) = self.context_menu_prev_focus.take()
+        {
+            window.focus(&prev);
+        }
+        cx.notify();
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        // The tab the menu was opened on, where it is now; gone, its actions do nothing.
+        let tab = |this: &Self, id: EntityId| {
+            this.editors
+                .iter()
+                .position(|editor| editor.entity_id() == id)
+        };
+        match action {
+            MenuAction::CloseTab(id) => {
+                if let Some(index) = tab(self, id) {
+                    self.close_editor_at(index, window, cx);
+                }
+            }
+            MenuAction::CloseOtherTabs(id) => {
+                if let Some(index) = tab(self, id) {
+                    self.close_other_editors(index, window, cx);
+                }
+            }
+            MenuAction::CloseTabsToRight(id) => {
+                if let Some(index) = tab(self, id) {
+                    self.close_editors_to_right(index, window, cx);
+                }
+            }
+            MenuAction::CloseSavedTabs(id) => {
+                if let Some(index) = tab(self, id) {
+                    self.close_saved_editors(Some(index), window, cx);
+                }
+            }
+            MenuAction::CloseAllTabs => self.close_all_editors(window, cx),
+            MenuAction::CopyPath(path) => self.copy_path_of(&path, false, cx),
+            MenuAction::CopyRelativePath(path) => self.copy_path_of(&path, true, cx),
+            MenuAction::RevealInFinder(path) => self.reveal_in_finder_of(&path, cx),
+            MenuAction::OpenFile(path) => {
+                self.open_path(&path, true, window, cx);
+            }
+            MenuAction::NewFileIn(dir) => self.tree.update(cx, |tree, cx| {
+                tree.begin_create_in(&dir, false, window, cx);
+            }),
+            MenuAction::NewFolderIn(dir) => self.tree.update(cx, |tree, cx| {
+                tree.begin_create_in(&dir, true, window, cx);
+            }),
+            MenuAction::ToggleFolder(path) => self.tree.update(cx, |tree, cx| {
+                tree.toggle_expanded(&path, cx);
+            }),
+            MenuAction::Rename(path) => self.tree.update(cx, |tree, cx| {
+                tree.begin_rename_at(&path, window, cx);
+            }),
+            MenuAction::Trash(path) => self.trash_entry(path, window, cx),
+            MenuAction::Cut => window.dispatch_action(Box::new(crate::editor::Cut), cx),
+            MenuAction::Copy => window.dispatch_action(Box::new(crate::editor::Copy), cx),
+            MenuAction::Paste => window.dispatch_action(Box::new(crate::editor::Paste), cx),
+            MenuAction::SelectAll => {
+                window.dispatch_action(Box::new(crate::editor::SelectAll), cx);
+            }
+        }
     }
 }
 
@@ -3627,14 +3228,14 @@ impl Render for Workspace {
             }
         }
         self.sync_titlebar(window, cx);
-        let chrome = Chrome::of(cx.global::<Theme>());
+        let theme = *cx.global::<Theme>();
         let content: AnyElement = match self.active_editor() {
             Some(editor) => AnyView::from(editor.clone())
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
-            None => Self::render_empty(chrome, cx).into_any_element(),
+            None => Self::render_empty(&theme, cx).into_any_element(),
         };
-        let notices = (!self.notices.is_empty()).then(|| self.render_notices(chrome, cx));
+        let notices = (!self.notices.is_empty()).then(|| self.render_notices(&theme, cx));
         let picker = self.picker.clone().map(|picker| {
             div()
                 .absolute()
@@ -3659,9 +3260,9 @@ impl Render for Workspace {
             .relative()
             .size_full()
             .flex()
-            .text_color(chrome.text)
+            .text_color(theme.chrome_text)
             .when(self.sidebar, |root| {
-                root.child(self.render_sidebar(chrome, cx))
+                root.child(self.render_sidebar(&theme, cx))
             })
             .child(
                 div()
@@ -3670,10 +3271,10 @@ impl Render for Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .bg(chrome.editor_bg)
-                    .child(self.render_tabs(chrome, cx))
+                    .bg(theme.editor_bg)
+                    .child(self.render_tabs(&theme, cx))
                     .child(div().flex_1().min_h_0().child(content))
-                    .child(self.render_status(chrome, cx)),
+                    .child(self.render_status(&theme, cx)),
             )
             .children(picker)
             .children(notices)
@@ -3686,6 +3287,7 @@ mod tests {
     use gpui::{QuitCalls, TestAppContext, VisualTestContext};
 
     use super::*;
+    use crate::{context_menu::bindings, history::BACK_LIMIT};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kiled-ws-{}-{name}", std::process::id()));
@@ -4075,6 +3677,7 @@ mod tests {
                 files: vec![file("notes.txt"), file("src/main.rs")],
                 active: 0,
                 sidebar: true,
+                ..Launch::default()
             },
             cx,
         );
@@ -4249,6 +3852,7 @@ mod tests {
                 files,
                 active: 1,
                 sidebar: true,
+                ..Launch::default()
             },
             cx,
         );
@@ -4273,6 +3877,7 @@ mod tests {
                 files,
                 active: 1,
                 sidebar: true,
+                ..Launch::default()
             },
             cx,
         );
@@ -4293,6 +3898,7 @@ mod tests {
                 files,
                 active: 0,
                 sidebar: true,
+                ..Launch::default()
             },
             cx,
         );
@@ -5467,7 +5073,7 @@ mod tests {
         editor.update(cx, |editor, cx| editor.select_and_center(6..6, cx));
         workspace.update(cx, |this, cx| {
             let here = this.location(cx).unwrap();
-            this.back.push(here);
+            let _ = this.history.push_back(here);
         });
         editor.update(cx, |editor, cx| editor.select_and_center(0..0, cx));
         cx.simulate_input("new\n");
@@ -5562,7 +5168,7 @@ mod tests {
                 let here = this.location(cx).unwrap();
                 this.push_back(here, cx);
             }
-            (this.back.len(), anchor)
+            (this.history.back_len(), anchor)
         });
         let held = editor.read_with(cx, |editor, _| editor.resolve(first));
         assert_eq!((len, held), (BACK_LIMIT, None));

@@ -2,10 +2,12 @@
 
 mod completion;
 mod config;
+mod context_menu;
 mod editor;
 mod editor_element;
 mod file_tree;
 mod find;
+mod history;
 mod keymap;
 mod lsp;
 mod picker;
@@ -289,10 +291,9 @@ fn launch(
     }
     match store.map(Store::load) {
         Some(Ok(Some(session))) => {
-            let restored = session.restorable();
-            if !restored.missing.is_empty() {
-                let names: Vec<String> = restored
-                    .missing
+            let (restored, missing) = session.restorable();
+            if !missing.is_empty() {
+                let names: Vec<String> = missing
                     .iter()
                     .map(|path| path.display().to_string())
                     .collect();
@@ -304,15 +305,7 @@ fn launch(
                     .into(),
                 );
             }
-            (
-                Launch {
-                    folder: restored.folder,
-                    files: restored.files,
-                    active: restored.active,
-                    sidebar: session.sidebar,
-                },
-                session.window,
-            )
+            (restored, session.window)
         }
         Some(Err(err)) => {
             notices.push(err.into());

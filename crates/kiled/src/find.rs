@@ -4,8 +4,8 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, Focusable, Hsla, KeyBinding, SharedString,
-    Subscription, Window, actions, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Entity, Focusable, KeyBinding, SharedString, Subscription,
+    Window, actions, div, prelude::*, px,
 };
 use kiled_core::{
     edit::Change,
@@ -358,19 +358,9 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let find = self.find.as_ref()?;
-        let theme = cx.global::<Theme>();
-        let colors = BarColors {
-            bg: theme.popover_bg,
-            border: theme.divider,
-            field: theme.editor_bg,
-            text: theme.chrome_text,
-            muted: theme.muted,
-            on: theme.accent,
-            hover: theme.hover,
-            error: theme.failure,
-        };
+        let theme = *cx.global::<Theme>();
         let count = find.summary(find.query.read(cx).text().is_empty());
-        let toggles = option_toggles(&find.options, colors, cx);
+        let toggles = option_toggles(&find.options, &theme, cx);
         let find_row = div()
             .flex()
             .items_center()
@@ -379,7 +369,7 @@ impl Editor {
                 bar_button(
                     "find-expand",
                     if find.replacing { "▾" } else { "▸" },
-                    colors,
+                    &theme,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     if let Some(find) = &mut this.find {
@@ -388,32 +378,32 @@ impl Editor {
                     cx.notify();
                 })),
             )
-            .child(field_box(&find.query, colors))
+            .child(field_box(&find.query, &theme))
             .child(toggles)
             .child(
                 div()
                     .w(px(78.))
                     .text_size(px(11.))
                     .text_color(if find.error.is_some() {
-                        colors.error
+                        theme.failure
                     } else {
-                        colors.muted
+                        theme.muted
                     })
                     .truncate()
                     .child(count),
             )
-            .child(bar_button("find-previous", "↑", colors).on_click(
+            .child(bar_button("find-previous", "↑", &theme).on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.find_step(false, window, cx)),
             ))
-            .child(bar_button("find-next", "↓", colors).on_click(
+            .child(bar_button("find-next", "↓", &theme).on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.find_step(true, window, cx)),
             ))
-            .child(bar_button("find-close", "×", colors).on_click(
+            .child(bar_button("find-close", "×", &theme).on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx)),
             ));
         let replace_row = find
             .replacing
-            .then(|| replace_row(&find.replacement, colors, cx));
+            .then(|| replace_row(&find.replacement, &theme, cx));
         Some(
             div()
                 .id("find-bar")
@@ -429,11 +419,11 @@ impl Editor {
                 .gap_1()
                 .rounded_md()
                 .border_1()
-                .border_color(colors.border)
-                .bg(colors.bg)
+                .border_color(theme.divider)
+                .bg(theme.popover_bg)
                 .shadow_md()
                 .text_size(px(12.))
-                .text_color(colors.text)
+                .text_color(theme.chrome_text)
                 .on_action(cx.listener(|this, _: &ToggleCase, _, cx| {
                     this.toggle(cx, |query| query.case_sensitive = !query.case_sensitive);
                 }))
@@ -480,67 +470,51 @@ impl FindBar {
 }
 
 /// The Replace field and its buttons.
-fn replace_row(
-    field: &Entity<TextField>,
-    colors: BarColors,
-    cx: &mut Context<Editor>,
-) -> gpui::Div {
+fn replace_row(field: &Entity<TextField>, theme: &Theme, cx: &mut Context<Editor>) -> gpui::Div {
     div()
         .flex()
         .items_center()
         .gap_1()
         .pl(px(22.))
-        .child(field_box(field, colors))
+        .child(field_box(field, theme))
         .child(
-            bar_button("replace-one", "Replace", colors)
+            bar_button("replace-one", "Replace", theme)
                 .debug_selector(|| "replace-one".to_owned())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_one(cx))),
         )
         .child(
-            bar_button("replace-all", "Replace All", colors)
+            bar_button("replace-all", "Replace All", theme)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_all(cx))),
         )
 }
 
 /// Match Case, Match Whole Word and Use Regular Expression.
-fn option_toggles(options: &Query, colors: BarColors, cx: &mut Context<Editor>) -> gpui::Div {
+fn option_toggles(options: &Query, theme: &Theme, cx: &mut Context<Editor>) -> gpui::Div {
     div()
         .flex()
         .gap(px(2.))
         .child(
-            toggle("find-case", "Aa", options.case_sensitive, colors).on_click(cx.listener(
+            toggle("find-case", "Aa", options.case_sensitive, theme).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.toggle(cx, |query| query.case_sensitive = !query.case_sensitive);
                 },
             )),
         )
         .child(
-            toggle("find-word", "ab", options.whole_word, colors).on_click(cx.listener(
+            toggle("find-word", "ab", options.whole_word, theme).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.toggle(cx, |query| query.whole_word = !query.whole_word);
                 },
             )),
         )
         .child(
-            toggle("find-regex", ".*", options.regex, colors).on_click(cx.listener(
+            toggle("find-regex", ".*", options.regex, theme).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| this.toggle(cx, |query| query.regex = !query.regex),
             )),
         )
 }
 
-#[derive(Clone, Copy)]
-struct BarColors {
-    bg: Hsla,
-    border: Hsla,
-    field: Hsla,
-    text: Hsla,
-    muted: Hsla,
-    on: Hsla,
-    hover: Hsla,
-    error: Hsla,
-}
-
-fn field_box(field: &Entity<TextField>, colors: BarColors) -> impl IntoElement {
+fn field_box(field: &Entity<TextField>, theme: &Theme) -> impl IntoElement {
     div()
         .w(px(200.))
         .h(px(24.))
@@ -549,16 +523,12 @@ fn field_box(field: &Entity<TextField>, colors: BarColors) -> impl IntoElement {
         .items_center()
         .rounded_sm()
         .border_1()
-        .border_color(colors.border)
-        .bg(colors.field)
+        .border_color(theme.divider)
+        .bg(theme.editor_bg)
         .child(field.clone())
 }
 
-fn bar_button(
-    id: &'static str,
-    label: &'static str,
-    colors: BarColors,
-) -> gpui::Stateful<gpui::Div> {
+fn bar_button(id: &'static str, label: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .h(px(22.))
@@ -569,8 +539,8 @@ fn bar_button(
         .justify_center()
         .rounded_sm()
         .cursor_pointer()
-        .text_color(colors.text)
-        .hover(|style| style.bg(colors.hover))
+        .text_color(theme.chrome_text)
+        .hover(|style| style.bg(theme.hover))
         .child(label)
 }
 
@@ -578,17 +548,17 @@ fn toggle(
     id: &'static str,
     label: &'static str,
     on: bool,
-    colors: BarColors,
+    theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    bar_button(id, label, colors)
+    bar_button(id, label, theme)
         .text_size(px(11.))
         .when(on, |button| {
             button
                 .border_1()
-                .border_color(colors.on)
-                .text_color(colors.on)
+                .border_color(theme.accent)
+                .text_color(theme.accent)
         })
-        .when(!on, |button| button.text_color(colors.muted))
+        .when(!on, |button| button.text_color(theme.muted))
 }
 
 #[cfg(test)]

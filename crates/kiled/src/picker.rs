@@ -819,29 +819,9 @@ fn ordered(query: &str, mut scored: Vec<(i64, usize, Vec<usize>)>) -> Vec<(usize
         .collect()
 }
 
-#[derive(Clone, Copy)]
-struct Colors {
-    bg: Hsla,
-    border: Hsla,
-    text: Hsla,
-    muted: Hsla,
-    selected: Hsla,
-    accent: Hsla,
-    field: Hsla,
-}
-
 impl Render for Picker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>();
-        let colors = Colors {
-            bg: theme.popover_bg,
-            border: theme.divider,
-            text: theme.chrome_text,
-            muted: theme.muted,
-            selected: theme.selected,
-            accent: theme.accent,
-            field: theme.editor_bg,
-        };
+        let theme = *cx.global::<Theme>();
         let text = self.query.read(cx).text().to_owned();
         let (mode, query) = mode_of(&text);
         let rows = self.rows(mode);
@@ -855,14 +835,14 @@ impl Render for Picker {
             div()
                 .px_3()
                 .py_2()
-                .text_color(colors.muted)
+                .text_color(theme.muted)
                 .child(hint)
                 .into_any_element()
         } else if rows.is_empty() {
             div()
                 .px_3()
                 .py_2()
-                .text_color(colors.muted)
+                .text_color(theme.muted)
                 .child(self.no_rows(mode, query))
                 .into_any_element()
         } else {
@@ -878,7 +858,7 @@ impl Render for Picker {
                             index,
                             &rows[index],
                             index == selected,
-                            colors,
+                            &theme,
                             picker.clone(),
                         )
                     })
@@ -898,11 +878,11 @@ impl Render for Picker {
             .flex_col()
             .rounded_lg()
             .border_1()
-            .border_color(colors.border)
-            .bg(colors.bg)
+            .border_color(theme.divider)
+            .bg(theme.popover_bg)
             .shadow_lg()
             .text_size(px(13.))
-            .text_color(colors.text)
+            .text_color(theme.chrome_text)
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(-1, cx)))
             .child(
@@ -914,8 +894,8 @@ impl Render for Picker {
                         .items_center()
                         .rounded_md()
                         .border_1()
-                        .border_color(colors.accent)
-                        .bg(colors.field)
+                        .border_color(theme.accent)
+                        .bg(theme.editor_bg)
                         .child(self.query.clone()),
                 ),
             )
@@ -928,7 +908,7 @@ fn row_element(
     index: usize,
     data: &(SharedString, SharedString, Vec<usize>, Vec<usize>),
     selected: bool,
-    colors: Colors,
+    theme: &Theme,
     picker: Entity<Picker>,
 ) -> gpui::Stateful<gpui::Div> {
     let (title, detail, positions, detail_positions) = data.clone();
@@ -939,7 +919,7 @@ fn row_element(
         &detail,
         &detail_positions,
         selected,
-        colors,
+        theme,
     )
     .on_click(move |_: &ClickEvent, _, cx| {
         picker.update(cx, |picker, cx| picker.choose(index, cx));
@@ -953,10 +933,14 @@ fn row(
     detail: &str,
     detail_positions: &[usize],
     selected: bool,
-    colors: Colors,
+    theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
     // The best match, the selected row, carries its folder in full; the rest are dimmed.
-    let detail_base = if selected { colors.text } else { colors.muted };
+    let detail_base = if selected {
+        theme.chrome_text
+    } else {
+        theme.muted
+    };
     div()
         .id(index)
         .w_full()
@@ -967,13 +951,13 @@ fn row(
         .gap_3()
         .rounded_md()
         .cursor_pointer()
-        .when(selected, |row| row.bg(colors.selected))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .children(marked(title, positions, colors.text, colors)),
-        )
+        .when(selected, |row| row.bg(theme.selected))
+        .child(div().flex().flex_none().children(marked(
+            title,
+            positions,
+            theme.chrome_text,
+            theme,
+        )))
         .child(
             div()
                 .flex_1()
@@ -981,32 +965,32 @@ fn row(
                 .flex()
                 .overflow_hidden()
                 .text_size(px(12.))
-                .children(marked(detail, detail_positions, detail_base, colors)),
+                .children(marked(detail, detail_positions, detail_base, theme)),
         )
 }
 
 /// A text split into runs at the matched chars, the matched in the accent color.
-fn marked(text: &str, positions: &[usize], base: Hsla, colors: Colors) -> Vec<AnyElement> {
+fn marked(text: &str, positions: &[usize], base: Hsla, theme: &Theme) -> Vec<AnyElement> {
     let mut pieces: Vec<AnyElement> = Vec::new();
     let mut run = String::new();
     let mut run_matched = false;
     for (at, ch) in text.chars().enumerate() {
         let matched = positions.contains(&at);
         if matched != run_matched && !run.is_empty() {
-            pieces.push(piece(std::mem::take(&mut run), run_matched, base, colors));
+            pieces.push(piece(std::mem::take(&mut run), run_matched, base, theme));
         }
         run_matched = matched;
         run.push(ch);
     }
     if !run.is_empty() {
-        pieces.push(piece(run, run_matched, base, colors));
+        pieces.push(piece(run, run_matched, base, theme));
     }
     pieces
 }
 
-fn piece(text: String, matched: bool, base: Hsla, colors: Colors) -> AnyElement {
+fn piece(text: String, matched: bool, base: Hsla, theme: &Theme) -> AnyElement {
     div()
-        .text_color(if matched { colors.accent } else { base })
+        .text_color(if matched { theme.accent } else { base })
         .child(text)
         .into_any_element()
 }

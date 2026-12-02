@@ -103,36 +103,31 @@ fn shown() -> bool {
     true
 }
 
-/// What of a saved session can be reopened.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Restored {
-    pub folder: Option<PathBuf>,
-    pub files: Vec<SavedFile>,
-    /// Index into `files`.
-    pub active: usize,
-    /// The folder and files that are gone, for a notice.
-    pub missing: Vec<PathBuf>,
-}
-
 impl Session {
-    /// The folder and files still on disk. The active one is the saved active file, or the
-    /// one nearest it when it is gone (the earlier on a tie).
-    pub fn restorable(&self) -> Restored {
+    /// What of this session can be reopened: the folder and files still on disk, the
+    /// sidebar as it was, and no window (that is opened before the session is). The active
+    /// file is the saved active file, or the one nearest it when it is gone (the earlier on
+    /// a tie). Also the folder and files that are gone, for a notice.
+    pub fn restorable(&self) -> (Self, Vec<PathBuf>) {
         let active = self
             .active_path
             .as_ref()
             .and_then(|path| self.files.iter().position(|file| &file.path == path))
             .unwrap_or(self.active);
-        let mut restored = Restored::default();
+        let mut restored = Self {
+            sidebar: self.sidebar,
+            ..Self::default()
+        };
+        let mut missing = Vec::new();
         match &self.folder {
             Some(folder) if folder.is_dir() => restored.folder = Some(folder.clone()),
-            Some(folder) => restored.missing.push(folder.clone()),
+            Some(folder) => missing.push(folder.clone()),
             None => {}
         }
         let mut nearest: Option<(usize, usize)> = None;
         for (index, file) in self.files.iter().enumerate() {
             if !file.path.is_file() {
-                restored.missing.push(file.path.clone());
+                missing.push(file.path.clone());
                 continue;
             }
             let distance = index.abs_diff(active);
@@ -142,7 +137,11 @@ impl Session {
             restored.files.push(file.clone());
         }
         restored.active = nearest.map_or(0, |(_, index)| index);
-        restored
+        restored.active_path = restored
+            .files
+            .get(restored.active)
+            .map(|file| file.path.clone());
+        (restored, missing)
     }
 }
 
@@ -286,12 +285,12 @@ mod tests {
             active_path: Some(dir.join("b.rs")),
             ..Session::default()
         };
-        let restored = session.restorable();
+        let (restored, missing) = session.restorable();
         assert_eq!(
             (
                 restored.files[restored.active].path.clone(),
                 restored.folder,
-                restored.missing
+                missing
             ),
             (
                 dir.join("b.rs"),
@@ -315,7 +314,7 @@ mod tests {
                 .concat()
         );
         let session: Session = toml::from_str(&old).unwrap();
-        let restored = session.restorable();
+        let (restored, _) = session.restorable();
         assert_eq!(restored.files[restored.active].path, dir.join("d.rs"));
     }
 

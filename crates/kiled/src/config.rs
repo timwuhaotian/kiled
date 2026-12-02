@@ -13,11 +13,11 @@ use gpui::{App, AppContext as _, Global, SharedString};
 use kiled_core::files;
 
 use crate::{
-    editor, file_tree, find, keymap, picker, settings,
+    context_menu, editor, file_tree, find, keymap, picker, settings,
     settings::{Settings, config_dir},
     settings_window, text_field,
     theme::Theme,
-    update_window, workspace,
+    update_window,
 };
 
 /// Modification times of both files; a change triggers a reload.
@@ -201,7 +201,7 @@ pub fn apply(cx: &mut App) -> Vec<SharedString> {
             .chain(text_field::bindings())
             .chain(settings_window::bindings())
             .chain(update_window::bindings())
-            .chain(workspace::bindings()),
+            .chain(context_menu::bindings()),
     );
     cx.set_global(Applied {
         keymap: table,

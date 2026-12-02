@@ -51,7 +51,9 @@ impl ThemeName {
     }
 }
 
-/// Every color the app draws with.
+/// Every color the app draws with. `Copy`, so a view takes its own copy before rendering and
+/// `cx` stays free for listeners.
+#[derive(Clone, Copy)]
 pub struct Theme {
     /// ANSI colors 0–15, as Kil's terminal palette has them; syntax colors come from these.
     pub ansi: [Hsla; 16],

@@ -4,7 +4,7 @@
 use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, App, Context, Hsla, MouseButton, Pixels, Point, ScrollStrategy, SharedString,
+    AnyElement, App, Context, MouseButton, Pixels, Point, ScrollStrategy, SharedString,
     UniformListScrollHandle, Window, anchored, deferred, div, point, prelude::*, px, uniform_list,
 };
 use kiled_core::{
@@ -755,15 +755,14 @@ impl Editor {
         let menu = self.completion.as_ref()?;
         let anchor = self.point_of(menu.start)?;
         let line_height = self.geometry?.line_height;
-        let theme = cx.global::<Theme>();
-        let colors = PopoverColors::of(theme);
+        let theme = *cx.global::<Theme>();
         let rows = Rc::clone(&menu.shown);
         let selected = menu.selected;
         let count = rows.len();
         let height = MENU_ROW_HEIGHT * f(count.min(MENU_ROWS)) + px(8.);
         let list = uniform_list("completions", count, move |range, _, _| {
             range
-                .map(|index| completion_row(index, &rows[index], index == selected, colors))
+                .map(|index| completion_row(index, &rows[index], index == selected, &theme))
                 .collect()
         })
         .track_scroll(menu.scroll.clone())
@@ -781,8 +780,8 @@ impl Editor {
                             .p_1()
                             .rounded_md()
                             .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.bg)
+                            .border_color(theme.divider)
+                            .bg(theme.popover_bg)
                             .shadow_lg()
                             .text_size(px(12.5))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -804,7 +803,7 @@ impl Editor {
         {
             return None;
         }
-        let colors = PopoverColors::of(cx.global::<Theme>());
+        let theme = *cx.global::<Theme>();
         let font = cx.global::<crate::settings::Settings>().font_family.clone();
         Some(
             deferred(
@@ -821,12 +820,12 @@ impl Editor {
                             .py_2()
                             .rounded_md()
                             .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.bg)
+                            .border_color(theme.divider)
+                            .bg(theme.popover_bg)
                             .shadow_lg()
                             .font_family(font)
                             .text_size(px(12.))
-                            .text_color(colors.text)
+                            .text_color(theme.chrome_text)
                             .whitespace_normal()
                             .child(hover.text.clone()),
                     ),
@@ -944,43 +943,20 @@ fn extra_edits(doc: &Document, edits: &[protocol::TextEdit], start: usize) -> Ve
     changes
 }
 
-#[derive(Clone, Copy)]
-struct PopoverColors {
-    bg: Hsla,
-    border: Hsla,
-    text: Hsla,
-    muted: Hsla,
-    selected: Hsla,
-    accent: Hsla,
-}
-
-impl PopoverColors {
-    fn of(theme: &Theme) -> Self {
-        Self {
-            bg: theme.popover_bg,
-            border: theme.divider,
-            text: theme.chrome_text,
-            muted: theme.muted,
-            selected: theme.selected,
-            accent: theme.accent,
-        }
-    }
-}
-
-fn completion_row(index: usize, row: &Row, selected: bool, colors: PopoverColors) -> AnyElement {
+fn completion_row(index: usize, row: &Row, selected: bool, theme: &Theme) -> AnyElement {
     let mut pieces: Vec<AnyElement> = Vec::new();
     let mut run = String::new();
     let mut run_matched = false;
     for (at, ch) in row.label.chars().enumerate() {
         let matched = row.positions.contains(&at);
         if matched != run_matched && !run.is_empty() {
-            pieces.push(label_piece(std::mem::take(&mut run), run_matched, colors));
+            pieces.push(label_piece(std::mem::take(&mut run), run_matched, theme));
         }
         run_matched = matched;
         run.push(ch);
     }
     if !run.is_empty() {
-        pieces.push(label_piece(run, run_matched, colors));
+        pieces.push(label_piece(run, run_matched, theme));
     }
     div()
         .id(index)
@@ -991,13 +967,13 @@ fn completion_row(index: usize, row: &Row, selected: bool, colors: PopoverColors
         .items_center()
         .gap_2()
         .rounded_sm()
-        .when(selected, |row| row.bg(colors.selected))
+        .when(selected, |row| row.bg(theme.selected))
         .child(
             div()
                 .w(px(34.))
                 .flex_none()
                 .text_size(px(10.))
-                .text_color(colors.muted)
+                .text_color(theme.muted)
                 .child(row.kind),
         )
         .child(div().flex().flex_none().children(pieces))
@@ -1007,15 +983,19 @@ fn completion_row(index: usize, row: &Row, selected: bool, colors: PopoverColors
                 .min_w_0()
                 .truncate()
                 .text_right()
-                .text_color(colors.muted)
+                .text_color(theme.muted)
                 .child(row.detail.clone()),
         )
         .into_any_element()
 }
 
-fn label_piece(text: String, matched: bool, colors: PopoverColors) -> AnyElement {
+fn label_piece(text: String, matched: bool, theme: &Theme) -> AnyElement {
     div()
-        .text_color(if matched { colors.accent } else { colors.text })
+        .text_color(if matched {
+            theme.accent
+        } else {
+            theme.chrome_text
+        })
         .child(text)
         .into_any_element()
 }
