@@ -9,7 +9,7 @@ use std::{
 use gpui::{Global, Pixels, SharedString, px};
 use kiled_core::text::Indent;
 use serde::Deserialize;
-use toml_edit::{Decor, DocumentMut, Item};
+use toml_edit::{Decor, DocumentMut, Item, Table};
 
 use crate::theme::ThemeName;
 
@@ -172,7 +172,8 @@ pub fn expand_home(text: &str) -> PathBuf {
 }
 
 /// `text` with the top-level `key = value`: an existing assignment's value replaced (its
-/// trailing comment kept), else one added after the other top-level keys. Edited as a TOML
+/// trailing comment kept), else one added after the other top-level keys, or after the
+/// comments heading a file that has none yet. Edited as a TOML
 /// document, not line by line, so comments, line endings, multi-line values and a `[` inside
 /// a string all survive. `text` that isn't valid TOML is returned unchanged.
 pub fn set_key(text: &str, key: &str, value: &toml::Value) -> String {
@@ -183,18 +184,48 @@ pub fn set_key(text: &str, key: &str, value: &toml::Value) -> String {
         let root = doc.as_table_mut();
         // Assigned in place: `Table::insert` would also replace the key, and with it the
         // comments above the line, which toml_edit keeps on the key.
-        match root.get_mut(key) {
-            Some(item) => {
-                if let Some(old) = item.as_value() {
-                    *value.decor_mut() = old.decor().clone();
-                }
-                *item = Item::Value(value);
+        if let Some(item) = root.get_mut(key) {
+            if let Some(old) = item.as_value() {
+                *value.decor_mut() = old.decor().clone();
             }
-            None => {
-                root.insert(key, Item::Value(value));
+            *item = Item::Value(value);
+        } else {
+            let first = !root
+                .iter()
+                .any(|(_, item)| item.is_value() || item.as_table().is_some_and(Table::is_dotted));
+            root.insert(key, Item::Value(value));
+            if first {
+                below_heading(doc, key);
             }
         }
     })
+}
+
+/// Moves the comments heading a file without top-level keys above the newly added `key`,
+/// which would otherwise print above them. `toml_edit` keeps them as the document's trailing
+/// text when there is no table, else in the first table's prefix: there only the part up to
+/// its last blank line moves, since comments right above a header are that table's.
+fn below_heading(doc: &mut DocumentMut, key: &str) {
+    let heading = if let Some(table) = first_table(doc.as_table_mut()) {
+        let prefix = table
+            .decor()
+            .prefix()
+            .and_then(|prefix| prefix.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let Some(end) = prefix.rfind("\n\n").map(|at| at + 2) else {
+            return;
+        };
+        table.decor_mut().set_prefix(&prefix[end..]);
+        prefix[..end].to_owned()
+    } else {
+        let trailing = doc.trailing().as_str().unwrap_or_default().to_owned();
+        doc.set_trailing("");
+        trailing
+    };
+    if let Some(mut key) = doc.as_table_mut().key_mut(key) {
+        key.leaf_decor_mut().set_prefix(heading);
+    }
 }
 
 /// `text` without the top-level assignment of `key`, so the default applies again. The
@@ -212,19 +243,21 @@ pub fn unset_key(text: &str, key: &str) -> String {
             .and_then(|prefix| prefix.as_str())
             .unwrap_or_default()
             .to_owned();
+        // The next top-level line: a key, or a dotted `a.b = 1` (a table in `toml_edit`).
         let next = root
             .iter()
             .skip_while(|(other, _)| *other != key)
             .skip(1)
-            .find(|(_, item)| item.is_value())
+            .find(|(_, item)| item.is_value() || item.as_table().is_some_and(Table::is_dotted))
             .map(|(next, _)| next.to_owned());
         root.remove(key);
         if prefix.is_empty() {
             return;
         }
-        if let Some(mut next) = next.as_deref().and_then(|next| root.key_mut(next)) {
-            prepend(next.leaf_decor_mut(), &prefix);
-        } else if let Some(table) = first_table(root) {
+        if next.is_some_and(|next| prepend_to_line(root, &next, &prefix)) {
+            return;
+        }
+        if let Some(table) = first_table(root) {
             prepend(table.decor_mut(), &prefix);
         } else {
             let trailing = doc.trailing().as_str().unwrap_or_default();
@@ -233,12 +266,12 @@ pub fn unset_key(text: &str, key: &str) -> String {
     })
 }
 
-/// Parses `text`, applies `edit` and prints it again. A file whose every line ends in CRLF
-/// is edited with LF and given CRLF back, since `toml_edit` writes a bare LF after each line
-/// it prints.
+/// Parses `text`, applies `edit` and prints it again. `toml_edit` writes a bare LF after each
+/// line it prints, so the file is edited with LF and given one line ending throughout: CRLF if
+/// most of its lines end in CRLF, else LF. A file mixing both comes out in one of them.
 fn edit_document(text: &str, edit: impl FnOnce(&mut DocumentMut)) -> String {
-    let crlf = text.contains("\r\n") && text.matches('\n').count() == text.matches("\r\n").count();
-    let source = if crlf {
+    let crlf = text.matches("\r\n").count() * 2 > text.matches('\n').count();
+    let source = if text.contains("\r\n") {
         Cow::Owned(text.replace("\r\n", "\n"))
     } else {
         Cow::Borrowed(text)
@@ -253,12 +286,12 @@ fn edit_document(text: &str, edit: impl FnOnce(&mut DocumentMut)) -> String {
 
 /// The first `[table]` or `[[array]]` header of `root` in the file, nested ones included:
 /// `[a.b]` alone makes `a` an implicit table, which has no header of its own.
-fn first_table(root: &mut toml_edit::Table) -> Option<&mut toml_edit::Table> {
+fn first_table(root: &mut Table) -> Option<&mut Table> {
     let first = header_positions(root).min()?;
     table_at(root, first)
 }
 
-fn headers(table: &toml_edit::Table) -> impl Iterator<Item = &toml_edit::Table> {
+fn headers(table: &Table) -> impl Iterator<Item = &Table> {
     table.iter().flat_map(|(_, item)| match item {
         Item::Table(table) => vec![table],
         Item::ArrayOfTables(array) => array.iter().collect(),
@@ -266,7 +299,7 @@ fn headers(table: &toml_edit::Table) -> impl Iterator<Item = &toml_edit::Table> 
     })
 }
 
-fn header_positions(table: &toml_edit::Table) -> Box<dyn Iterator<Item = isize> + '_> {
+fn header_positions(table: &Table) -> Box<dyn Iterator<Item = isize> + '_> {
     Box::new(headers(table).flat_map(|table| {
         let own = (!table.is_implicit() && !table.is_dotted())
             .then(|| table.position())
@@ -275,7 +308,7 @@ fn header_positions(table: &toml_edit::Table) -> Box<dyn Iterator<Item = isize> 
     }))
 }
 
-fn table_at(table: &mut toml_edit::Table, position: isize) -> Option<&mut toml_edit::Table> {
+fn table_at(table: &mut Table, position: isize) -> Option<&mut Table> {
     let children = table.iter_mut().flat_map(|(_, item)| match item {
         Item::Table(table) => vec![table],
         Item::ArrayOfTables(array) => array.iter_mut().collect(),
@@ -290,6 +323,27 @@ fn table_at(table: &mut toml_edit::Table, position: isize) -> Option<&mut toml_e
         }
     }
     None
+}
+
+/// Puts `text` above the line that starts `key` in `table`: a dotted `a.b = 1` keeps the
+/// comments above it on its innermost key. False if `table` has no `key`.
+fn prepend_to_line(table: &mut Table, key: &str, text: &str) -> bool {
+    let inner = table
+        .get(key)
+        .and_then(Item::as_table)
+        .filter(|inner| inner.is_dotted())
+        .and_then(|inner| inner.iter().next())
+        .map(|(inner, _)| inner.to_owned());
+    match inner {
+        Some(inner) => table
+            .get_mut(key)
+            .and_then(Item::as_table_mut)
+            .is_some_and(|table| prepend_to_line(table, &inner, text)),
+        None => table.key_mut(key).is_some_and(|mut key| {
+            prepend(key.leaf_decor_mut(), text);
+            true
+        }),
+    }
 }
 
 fn prepend(decor: &mut Decor, text: &str) {
@@ -513,6 +567,55 @@ mod tests {
                 "tab_size"
             ),
             "font_family = \"\"\"\n[Mono]\n\"\"\"\n"
+        );
+    }
+
+    #[test]
+    fn set_key_should_add_the_first_key_below_the_comments_heading_the_file() {
+        let theme = toml::Value::from("paper");
+        assert_eq!(
+            set_key("# mine\n", "theme", &theme),
+            "# mine\ntheme = \"paper\"\n"
+        );
+        assert_eq!(
+            set_key("# head\n\n[servers]\n", "theme", &theme),
+            "# head\n\ntheme = \"paper\"\n[servers]\n"
+        );
+        // A comment right above a header is the table's, and stays with it.
+        assert_eq!(
+            set_key("# head\n\n# servers\n[servers]\n", "theme", &theme),
+            "# head\n\ntheme = \"paper\"\n# servers\n[servers]\n"
+        );
+        assert_eq!(
+            set_key("# servers\n[servers]\n", "theme", &theme),
+            "theme = \"paper\"\n# servers\n[servers]\n"
+        );
+    }
+
+    #[test]
+    fn mixed_line_endings_should_come_out_as_the_majority() {
+        assert_eq!(
+            set_key("a = 1\r\nb = 2\r\nc = 3\n", "a", &2.into()),
+            "a = 2\r\nb = 2\r\nc = 3\r\n"
+        );
+        assert_eq!(
+            set_key("a = 1\r\n# c\nb = 2\n", "a", &2.into()),
+            "a = 2\n# c\nb = 2\n"
+        );
+    }
+
+    #[test]
+    fn unset_key_should_keep_the_comment_above_a_dotted_key_that_follows() {
+        assert_eq!(
+            unset_key(
+                "# mine\ntheme = \"dusk\"\nservers.rust = []\nservers.go = []\n",
+                "theme"
+            ),
+            "# mine\nservers.rust = []\nservers.go = []\n"
+        );
+        assert_eq!(
+            unset_key("# mine\nx = 1\n# c\na.b.c = 1\n[t]\n", "x"),
+            "# mine\n# c\na.b.c = 1\n[t]\n"
         );
     }
 }

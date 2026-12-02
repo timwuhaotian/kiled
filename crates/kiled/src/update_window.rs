@@ -141,11 +141,13 @@ impl UpdateWindow {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        match self.shown {
+        match &self.shown {
             Shown::Ready(_) => update::restart(cx),
-            // Try Again is the failure's primary answer.
-            Shown::Failed(_) => update::check_now(cx),
-            Shown::Working(_) | Shown::UpToDate => window.remove_window(),
+            // Try Again is the failure's primary answer, where it has one.
+            Shown::Failed(err) if update::can_retry(err) => update::check_now(cx),
+            Shown::Failed(_) | Shown::UpToDate => window.remove_window(),
+            // No button is primary while it works: Return mustn't close it under the user.
+            Shown::Working(_) => {}
         }
     }
 
@@ -240,13 +242,17 @@ impl UpdateWindow {
         let dismiss =
             |id, label| button(id, label, c).on_click(|_, window, _| window.remove_window());
         let row = div().flex().justify_end().gap_2();
-        match self.shown {
+        match &self.shown {
             Shown::Working(_) => row.child(dismiss("update-hide", "Hide")),
             Shown::Ready(_) => row.child(dismiss("update-later", "Later")).child(
                 primary("update-restart", "Restart Now", c)
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| update::restart(cx))),
             ),
             Shown::UpToDate => row.child(dismiss("update-ok", "OK")),
+            // Trying again can't help a copy that can't update itself: OK is the only answer.
+            Shown::Failed(err) if !update::can_retry(err) => row.child(
+                primary("update-ok", "OK", c).on_click(|_, window, _| window.remove_window()),
+            ),
             // A failure is mostly the network: another check, in this window, is one click.
             Shown::Failed(_) => row.child(dismiss("update-ok", "OK")).child(
                 primary("update-retry", "Try Again", c)
@@ -472,6 +478,37 @@ mod tests {
             "{detail}"
         );
         assert_eq!(open_windows(cx).len(), 1);
+
+        // That failure can't be retried: Return is OK, and closes the window without a check.
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(Confirm), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(open_windows(cx).len(), 0);
+    }
+
+    #[gpui::test]
+    fn return_should_not_close_the_window_while_it_works(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.bind_keys(bindings());
+            show(Shown::Working(Arc::new(Progress::default())), cx);
+        });
+        cx.run_until_parked();
+        let [window] = open_windows(cx)[..] else {
+            panic!("one update window");
+        };
+        window
+            .update(cx, |this, window, cx| {
+                window.focus(&this.focus_handle);
+                window.dispatch_action(Box::new(Confirm), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(open_windows(cx).len(), 1);
+        assert_eq!(headline(window, cx), "Checking for updates…");
     }
 
     #[test]
