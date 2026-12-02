@@ -237,6 +237,11 @@ impl Buffer {
     }
 }
 
+/// Pasted text as one line: each line break, `\r\n` included, becomes one space.
+fn one_line(text: &str) -> String {
+    text.replace("\r\n", "\n").replace(['\r', '\n'], " ")
+}
+
 /// UTF-8 offset of the char at UTF-16 offset `utf16` in `text`, clamped to its end.
 fn byte_offset(text: &str, utf16: usize) -> usize {
     let mut units = 0;
@@ -334,8 +339,11 @@ impl TextField {
 
     fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
         let before = self.buffer.text.clone();
+        let preedit = self.buffer.marked.is_some();
         f(&mut self.buffer);
-        if self.buffer.text != before {
+        // A preedit changes the text without `Changed` (it isn't typed yet), so committing
+        // one reports the text even when the commit matches the preedit letter for letter.
+        if self.buffer.text != before || (preedit && self.buffer.marked.is_none()) {
             cx.emit(FieldEvent::Changed(self.buffer.text.clone().into()));
         }
         cx.notify();
@@ -347,7 +355,8 @@ impl TextField {
     }
 
     fn blurred(&mut self, cx: &mut Context<Self>) {
-        self.buffer.marked = None;
+        // Leaving keeps the preedit as typed text.
+        self.edit(cx, |buffer| buffer.marked = None);
         if self.commit_on_blur && self.buffer.text != self.confirmed {
             self.confirm(&Confirm, cx);
         } else {
@@ -385,7 +394,7 @@ impl TextField {
 
     fn paste(&mut self, _: &Paste, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let line = text.replace(['\r', '\n'], " ");
+            let line = one_line(&text);
             self.edit(cx, |buffer| buffer.replace(None, &line));
         }
     }
@@ -486,8 +495,9 @@ impl EntityInputHandler for TextField {
             .map(|range| self.buffer.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.buffer.marked = None;
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        // The IME keeps the preedit as it stands: a commit like any other.
+        self.edit(cx, |buffer| buffer.marked = None);
     }
 
     fn replace_text_in_range(
@@ -798,5 +808,41 @@ mod tests {
         assert_eq!(buffer.marked, Some(1..6));
         buffer.replace(None, "中");
         assert_eq!((buffer.text.as_str(), buffer.marked), ("x中", None));
+    }
+
+    #[test]
+    fn pasted_crlf_should_become_one_space() {
+        assert_eq!(one_line("a\r\nb\nc\rd"), "a b c d");
+    }
+
+    #[gpui::test]
+    fn an_ime_commit_should_emit_changed(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::theme::Theme::default()));
+        let window = cx.add_window(|window, cx| TextField::new("", window, cx));
+        let field = window.root(cx).unwrap();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&field, move |_, event: &FieldEvent, _| {
+                seen.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        window
+            .update(cx, |field, window, cx| {
+                // Latin text through an IME: the commit is the preedit, unchanged.
+                field.replace_and_mark_text_in_range(None, "ab", None, window, cx);
+                field.replace_text_in_range(None, "ab", window, cx);
+                field.replace_and_mark_text_in_range(None, "c", None, window, cx);
+                field.unmark_text(window, cx);
+            })
+            .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            [
+                FieldEvent::Changed("ab".into()),
+                FieldEvent::Changed("abc".into())
+            ]
+        );
     }
 }

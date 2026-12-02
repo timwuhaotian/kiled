@@ -117,9 +117,14 @@ fn edit_settings_at(path: &Path, edit: impl FnOnce(&str) -> String) -> Result<Se
 /// keeps the settings already in effect; invalid keymap entries are skipped one by one.
 pub fn apply(cx: &mut App) -> Vec<SharedString> {
     let mut notices = Vec::new();
-    match read("config.toml", &mut notices).map(|text| Settings::parse(&text)) {
-        Some(Ok(settings)) => cx.set_global(settings),
-        Some(Err(err)) => notices.push(format!("Invalid config.toml: {err}").into()),
+    match read("config.toml", &mut notices) {
+        Some(text) => match Settings::parse(&text) {
+            Ok(settings) => {
+                notices.extend(unknown_key_notices(&text));
+                cx.set_global(settings);
+            }
+            Err(err) => notices.push(format!("Invalid config.toml: {err}").into()),
+        },
         None => cx.set_global(Settings::default()),
     }
     if !cx.has_global::<Settings>() {
@@ -161,6 +166,15 @@ pub fn apply(cx: &mut App) -> Vec<SharedString> {
     notices
 }
 
+/// One notice per key in `config.toml` that no setting reads; the other keys still apply.
+fn unknown_key_notices(text: &str) -> impl Iterator<Item = SharedString> {
+    Settings::unknown_keys(text).into_iter().map(|key| {
+        SharedString::from(format!(
+            "Ignored unknown config.toml key {key}. Check its spelling or remove it."
+        ))
+    })
+}
+
 /// `keymap.toml`'s text, if there is one.
 pub fn read_keymap() -> Result<Option<String>, String> {
     load("keymap.toml")
@@ -170,20 +184,30 @@ pub fn read_keymap() -> Result<Option<String>, String> {
 /// yet — and saves it as `config.toml` is saved.
 ///
 /// # Errors
-/// If the file can't be created or written.
+/// If the file can't be created or written, or the edit would add an invalid binding.
 pub fn update_keymap(edit: impl FnOnce(&str) -> String) -> Result<(), String> {
     let path =
         file("keymap.toml").ok_or("Can't determine the config folder because HOME is not set.")?;
     update_keymap_at(&path, edit).map_err(|err| format!("Can't update keymap.toml: {err}"))
 }
 
-fn update_keymap_at(path: &Path, edit: impl FnOnce(&str) -> String) -> io::Result<()> {
-    let current = read_path(path)?;
-    let text = edit(current.as_deref().unwrap_or(keymap::TEMPLATE));
+/// Nothing is written if the edit adds a problem the file didn't have; problems the user
+/// already wrote stay theirs to fix and don't block the edit.
+fn update_keymap_at(path: &Path, edit: impl FnOnce(&str) -> String) -> Result<(), String> {
+    let current = read_path(path).map_err(|err| err.to_string())?;
+    let before = current.as_deref().unwrap_or(keymap::TEMPLATE);
+    let text = edit(before);
+    let (_, known) = keymap::resolve(Some(before));
+    let (_, errors) = keymap::resolve(Some(&text));
+    if let Some(new) = errors.iter().find(|err| !known.contains(err)) {
+        return Err(format!("{}: {}", new.key, new.reason));
+    }
     path.parent()
         .map_or(Ok(()), fs::create_dir_all)
+        // Saved as any file is: whole or not at all, and a symlink into dotfiles stays one.
         .and_then(|()| files::save(path, &text))
         .map(drop)
+        .map_err(|err| err.to_string())
 }
 
 /// The path of `keymap.toml`, written first as a commented template if there is none.
@@ -193,13 +217,26 @@ fn update_keymap_at(path: &Path, edit: impl FnOnce(&str) -> String) -> io::Resul
 pub fn keymap_file() -> Result<PathBuf, String> {
     let path =
         file("keymap.toml").ok_or("Can't determine the config folder because HOME is not set.")?;
-    if !path.exists() {
-        path.parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::write(&path, keymap::TEMPLATE))
-            .map_err(|err| format!("Can't create keymap.toml: {err}"))?;
-    }
+    path.parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| write_new(&path, keymap::TEMPLATE))
+        .map_err(|err| format!("Can't create keymap.toml: {err}"))?;
     Ok(path)
+}
+
+/// Writes `text` to `path` unless something is there already: checking first and then
+/// writing could overwrite a file that appeared in between.
+fn write_new(path: &Path, text: &str) -> io::Result<()> {
+    use io::Write as _;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(text.as_bytes()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Opens the config folder in Finder.
@@ -281,6 +318,57 @@ mod tests {
                 keymap::keys_for(&table, keymap::Command::ToggleSidebar)
             ),
             (vec![], vec!["cmd-shift-b"])
+        );
+    }
+
+    #[test]
+    fn update_keymap_should_refuse_an_invalid_binding_and_leave_the_file_alone() {
+        let path = scratch("keymap-invalid").with_file_name("keymap.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "# mine\n").unwrap();
+        let result = update_keymap_at(&path, |text| {
+            format!("{text}\"cmd-k\" = \"no-such-command\"\n")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# mine\n");
+    }
+
+    #[test]
+    fn update_keymap_should_not_be_blocked_by_a_problem_already_in_the_file() {
+        let path = scratch("keymap-old-error").with_file_name("keymap.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let broken = "\"cmd-k\" = \"no-such-command\"\n";
+        fs::write(&path, broken).unwrap();
+        update_keymap_at(&path, |text| {
+            keymap::rebind(text, keymap::Command::ToggleSidebar, "cmd-shift-b")
+        })
+        .unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("cmd-shift-b"));
+    }
+
+    #[test]
+    fn write_new_should_keep_a_file_that_is_already_there() {
+        let path = scratch("write-new").with_file_name("keymap.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_new(&path, "first").unwrap();
+        write_new(&path, "second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+    }
+
+    #[test]
+    fn each_unknown_config_key_should_get_a_notice() {
+        let notices: Vec<_> =
+            unknown_key_notices("fontsize = 15.0\ntheme = \"dusk\"\nzoom = 2\n").collect();
+        assert_eq!(
+            notices,
+            [
+                SharedString::from(
+                    "Ignored unknown config.toml key fontsize. Check its spelling or remove it."
+                ),
+                SharedString::from(
+                    "Ignored unknown config.toml key zoom. Check its spelling or remove it."
+                ),
+            ]
         );
     }
 }

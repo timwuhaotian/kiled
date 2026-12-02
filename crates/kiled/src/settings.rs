@@ -48,8 +48,10 @@ impl Default for Settings {
     }
 }
 
+/// Unknown keys are ignored, not rejected: one misspelt key must not void the rest of the
+/// file. [`Settings::unknown_keys`] names them so the user hears about it.
 #[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct SettingsFile {
     theme: Option<ThemeName>,
     font_family: Option<String>,
@@ -62,11 +64,25 @@ struct SettingsFile {
     servers: BTreeMap<String, Vec<String>>,
 }
 
+/// The keys [`SettingsFile`] reads.
+const KEYS: [&str; 9] = [
+    "theme",
+    "font_family",
+    "font_size",
+    "tab_size",
+    "insert_spaces",
+    "cursor_blink",
+    "sidebar_opacity",
+    "auto_update",
+    "servers",
+];
+
 impl Settings {
     /// Parses `text` over the defaults.
     ///
     /// # Errors
-    /// On invalid TOML, unknown keys or out-of-range values.
+    /// On invalid TOML or out-of-range values. Unknown keys are ignored; see
+    /// [`Self::unknown_keys`].
     pub fn parse(text: &str) -> Result<Self, String> {
         let file: SettingsFile = toml::from_str(text).map_err(|err| err.to_string())?;
         let defaults = Self::default();
@@ -104,6 +120,20 @@ impl Settings {
             auto_update: file.auto_update.unwrap_or(defaults.auto_update),
             servers: file.servers,
         })
+    }
+
+    /// The top-level keys of `text` that no setting reads, such as a misspelt
+    /// `fontsize`. Empty if `text` isn't valid TOML ([`Self::parse`] reports that).
+    pub fn unknown_keys(text: &str) -> Vec<String> {
+        text.parse::<toml::Table>()
+            .map(|table| {
+                table
+                    .keys()
+                    .filter(|key| !KEYS.contains(&key.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Indentation for files that don't show their own.
@@ -230,8 +260,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_should_reject_unknown_keys_and_absurd_values() {
-        assert!(Settings::parse("fontsize = 15.0").is_err());
+    fn an_unknown_key_should_be_named_and_the_other_settings_still_apply() {
+        let text = "fontsize = 15.0\ntab_size = 2\n[servers]\ntaplo = []\n";
+        let settings = Settings::parse(text).unwrap();
+        assert_eq!(
+            (
+                Settings::unknown_keys(text),
+                settings.tab_size,
+                settings.servers.len()
+            ),
+            (vec!["fontsize".to_owned()], 2, 1)
+        );
+    }
+
+    #[test]
+    fn every_setting_should_be_a_known_key() {
+        let text = "theme = \"paper\"\nfont_family = \"Menlo\"\nfont_size = 13.0\n\
+            tab_size = 4\ninsert_spaces = true\ncursor_blink = true\nsidebar_opacity = 0.5\n\
+            auto_update = true\n[servers]\n";
+        assert_eq!(Settings::unknown_keys(text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn parse_should_reject_absurd_values() {
         assert_eq!(
             Settings::parse("font_size = 400.0").unwrap_err(),
             "font_size must be between 6 and 72 (found 400)"

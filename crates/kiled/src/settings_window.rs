@@ -72,7 +72,8 @@ pub struct SettingsWindow {
     keys: Vec<(String, Command)>,
     /// The command whose next keypress is being recorded.
     recording: Option<Command>,
-    /// Swallows every keypress while recording, so `cmd-w` is read and not acted on.
+    /// Swallows the Settings window's keypresses while recording, so `cmd-w` is read and
+    /// not acted on.
     recorder: Option<Subscription>,
     /// Last problem reading or writing a file.
     error: Option<SharedString>,
@@ -93,7 +94,16 @@ impl SettingsWindow {
         };
         let font_family =
             cx.new(|cx| TextField::new(&file.font_family, window, cx).committing_on_blur());
-        let subscriptions = vec![cx.subscribe_in(&font_family, window, Self::font_family_edited)];
+        let subscriptions = vec![
+            cx.subscribe_in(&font_family, window, Self::font_family_edited),
+            // Keys pressed in another window are that window's: recording stops when
+            // Settings is left, so nothing is recorded or held up behind its back.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.stop_recording(cx);
+                }
+            }),
+        ];
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             file,
@@ -168,9 +178,7 @@ impl SettingsWindow {
     /// already listening puts it back.
     fn record(&mut self, command: Command, cx: &mut Context<Self>) {
         if self.recording == Some(command) {
-            self.recording = None;
-            self.recorder = None;
-            cx.notify();
+            self.stop_recording(cx);
             return;
         }
         self.recording = Some(command);
@@ -187,10 +195,19 @@ impl SettingsWindow {
                 if let Err(err) = settings.update(cx, |this, cx| this.recorded(&keystroke, cx)) {
                     log::error!("recording a key: {err:#}");
                 }
+                // Only here: another window's keys (⌘S in an editor) still do their work.
+                cx.stop_propagation();
             }
-            cx.stop_propagation();
         }));
         cx.notify();
+    }
+
+    /// Stops listening for a key, if it was; the shortcut stays as it was.
+    fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording.take().is_some() {
+            self.recorder = None;
+            cx.notify();
+        }
     }
 
     /// A key arrived while recording.
@@ -203,6 +220,23 @@ impl SettingsWindow {
         let Some(keys) = keymap::keystroke_of(event) else {
             return;
         };
+        if keys == "escape" {
+            self.stop_recording(cx);
+            return;
+        }
+        // A letter or symbol on its own (or with only ⇧) is typing, not a shortcut: bound,
+        // it would stop that character from being typed. Keep listening for another.
+        if typed_alone(event) {
+            self.error = Some(
+                format!(
+                    "{} on its own types a character. Hold ⌘, ⌃ or ⌥ with it, or press Escape to cancel.",
+                    keymap::display(&keys)
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
         self.recording = None;
         self.recorder = None;
         let taken = self
@@ -280,6 +314,14 @@ impl SettingsWindow {
 }
 
 /// The sidebar opacity in effect: the file's, else the theme's.
+/// A printable key without ⌘, ⌃, ⌥ or fn: `a`, `shift-/`, `space`. F-keys and keys
+/// like Return or the arrows aren't printable, so they can be shortcuts on their own.
+fn typed_alone(event: &Keystroke) -> bool {
+    let modifiers = event.modifiers;
+    let held = modifiers.platform || modifiers.control || modifiers.alt || modifiers.function;
+    !held && (event.key == "space" || event.key.chars().count() == 1)
+}
+
 fn sidebar_opacity(file: &Settings) -> f32 {
     file.sidebar_opacity
         .unwrap_or_else(|| Theme::named(file.theme).sidebar_bg.a)
@@ -815,7 +857,7 @@ impl Render for SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Modifiers, TestAppContext, WindowHandle};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 
     use super::*;
 
@@ -862,9 +904,103 @@ mod tests {
             })
             .unwrap();
         settings
+            .update(cx, |this, _, cx| this.stop_recording(cx))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn recording_should_refuse_bare_a(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        settings
+            .update(cx, |this, _, cx| {
+                this.keys = keymap::resolve(None).0;
+                this.record(Command::ToggleSidebar, cx);
+            })
+            .unwrap();
+        cx.simulate_keystrokes(settings.into(), "a shift-a space");
+        settings
+            .update(cx, |this, _, cx| {
+                assert_eq!(this.recording, Some(Command::ToggleSidebar));
+                assert!(this.error.is_some());
+                this.stop_recording(cx);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn f_keys_and_modified_letters_should_be_recordable() {
+        let recordable = ["f5", "cmd-a", "alt-a", "ctrl-space", "enter", "up"]
+            .map(|keys| !typed_alone(&Keystroke::parse(keys).unwrap()));
+        assert_eq!(recordable, [true; 6]);
+    }
+
+    #[gpui::test]
+    fn escape_should_cancel_recording(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        settings
+            .update(cx, |this, _, cx| this.record(Command::ToggleSidebar, cx))
+            .unwrap();
+        cx.simulate_keystrokes(settings.into(), "escape");
+        settings
             .update(cx, |this, _, _| {
-                this.recording = None;
-                this.recorder = None;
+                assert_eq!((this.recording, this.error.clone()), (None, None));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn leaving_settings_should_cancel_recording(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        settings
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        settings
+            .update(cx, |this, _, cx| this.record(Command::ToggleSidebar, cx))
+            .unwrap();
+        VisualTestContext::from_window(settings.into(), cx).deactivate_window();
+        settings
+            .update(cx, |this, _, _| {
+                assert_eq!((this.recording, this.recorder.is_none()), (None, true));
+            })
+            .unwrap();
+    }
+
+    /// Counts the keys that reach it.
+    struct Probe {
+        focus_handle: FocusHandle,
+        keys: usize,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, _| this.keys += 1))
+        }
+    }
+
+    #[gpui::test]
+    fn another_windows_keys_should_still_dispatch_while_recording(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        let other = cx.add_window(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle);
+            Probe {
+                focus_handle,
+                keys: 0,
+            }
+        });
+        cx.run_until_parked();
+        settings
+            .update(cx, |this, _, cx| this.record(Command::ToggleSidebar, cx))
+            .unwrap();
+        cx.simulate_keystrokes(other.into(), "cmd-s");
+        assert_eq!(other.update(cx, |probe, _, _| probe.keys).unwrap(), 1);
+        settings
+            .update(cx, |this, _, cx| {
+                assert_eq!(this.recording, Some(Command::ToggleSidebar));
+                this.stop_recording(cx);
             })
             .unwrap();
     }
