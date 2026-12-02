@@ -1014,14 +1014,18 @@ fn fits(changes: &[Change], len: usize) -> bool {
 /// Replaces `range` with `text` and puts a single cursor after it: accepting a completion
 /// or a replace.
 pub fn replace_range(doc: &mut Document, range: Range<usize>, text: &str) -> bool {
-    let end = range.start + len_chars(text);
+    let start = range.start;
     doc.transact(
         vec![Change {
             range,
             text: text.to_owned(),
         }],
         EditKind::Other,
-        |_, before| {
+        |changes, before| {
+            // Measured as it went in, its line breaks made `\n`: a `\r\n` is one char there.
+            let end = changes
+                .first()
+                .map_or(start, |change| change.range.start + len_chars(&change.text));
             let mut after = before.clone();
             after.keep_primary();
             after.map(|selection| selection.moved(end, false));
@@ -1401,5 +1405,12 @@ mod tests {
         insert(&mut doc, "x");
         doc.undo();
         assert_eq!(shown(&doc), "a|\nb|\n");
+    }
+
+    #[test]
+    fn replace_range_should_put_the_cursor_after_crlf_text_as_it_went_in() {
+        let mut doc = doc("ab|");
+        replace_range(&mut doc, 0..1, "x\r\ny");
+        assert_eq!(shown(&doc), "x\ny|b");
     }
 }

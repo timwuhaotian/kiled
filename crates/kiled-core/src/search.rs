@@ -49,6 +49,10 @@ impl Query {
         let word_check = self.whole_word && self.regex;
         Ok(self.build(!word_check)?.map(|regex| Compiled {
             locations: regex.capture_locations(),
+            // `\B` and the like match nothing between two word chars, and they match the
+            // empty text too: a regex that doesn't can't match anywhere inside a word but
+            // with a word char.
+            word_skip: word_check && !regex.is_match(""),
             regex,
             is_regex: self.regex,
             word_check,
@@ -98,6 +102,9 @@ pub struct Compiled {
     is_regex: bool,
     /// A whole-word regex: each match's edges are checked against its neighbours.
     word_check: bool,
+    /// A whole-word regex that can't match empty inside a word: after a match joined to
+    /// the word before it, the rest of that word can be skipped.
+    word_skip: bool,
     /// Reused for each replacement's groups, so Replace All doesn't allocate per match.
     locations: CaptureLocations,
 }
@@ -187,7 +194,9 @@ impl Compiled {
     /// As `find_iter`, an empty match right where the last match ended is skipped, and the
     /// search moves on a char after an empty match. A whole-word regex match whose edge is a
     /// word char next to another word char is rejected, and the search retries a char
-    /// later (so a rejected match can't hide a good one that overlaps it).
+    /// later (so a rejected match can't hide a good one that overlaps it). One joined to
+    /// the word before it retries past that word instead: every match starting inside it
+    /// would be joined too, and trying each would take time growing with the word's square.
     fn each_match(&self, haystack: &str, mut f: impl FnMut(Range<usize>) -> bool) {
         let mut at = 0;
         let mut last_end = None;
@@ -195,6 +204,12 @@ impl Compiled {
             let range = found.range();
             let skip = (range.is_empty() && last_end == Some(range.end))
                 || (self.word_check && !whole_word_at(haystack, &range));
+            if skip && self.word_skip && joined_before(haystack, &range) {
+                at = haystack[range.start..]
+                    .find(|ch| !is_word_char(ch))
+                    .map_or(haystack.len(), |offset| range.start + offset);
+                continue;
+            }
             if skip {
                 match next_char(haystack, range.start) {
                     Some(next) => at = next,
@@ -234,6 +249,18 @@ fn whole_word_at(haystack: &str, range: &Range<usize>) -> bool {
     )
 }
 
+/// Whether `range` of `haystack` starts with a word char that follows another.
+fn joined_before(haystack: &str, range: &Range<usize>) -> bool {
+    haystack[range.clone()]
+        .chars()
+        .next()
+        .is_some_and(is_word_char)
+        && haystack[..range.start]
+            .chars()
+            .next_back()
+            .is_some_and(is_word_char)
+}
+
 /// The byte offset just past the char at `byte`, or `None` at the end.
 fn next_char(text: &str, byte: usize) -> Option<usize> {
     text[byte..].chars().next().map(|ch| byte + ch.len_utf8())
@@ -248,6 +275,7 @@ pub fn find_all(rope: &Rope, regex: &Regex) -> Vec<Range<usize>> {
         regex: regex.clone(),
         is_regex: true,
         word_check: false,
+        word_skip: false,
     };
     compiled.find_all(rope)
 }
@@ -526,6 +554,35 @@ mod tests {
         );
         let compiled = word("o+", true).compiled().unwrap().unwrap();
         assert_eq!(compiled.find_all(&Rope::from("foo oo")), vec![4..6]);
+        // A regex that matches empty may still match inside a word.
+        let compiled = word(r"\B", true).compiled().unwrap().unwrap();
+        assert_eq!(compiled.find_all(&Rope::from("ab")), vec![1..1]);
+    }
+
+    #[test]
+    fn a_whole_word_regex_should_skip_past_a_long_word_it_is_joined_to() {
+        let compiled = Query {
+            whole_word: true,
+            regex: true,
+            ..literal("o+")
+        }
+        .compiled()
+        .unwrap()
+        .unwrap();
+        let text = format!("f{} oo", "o".repeat(200_000));
+        let started = std::time::Instant::now();
+        let found = compiled.find_all(&Rope::from(text.as_str()));
+        // Trying each of the word's chars would take minutes.
+        assert_eq!(
+            (found, started.elapsed() < std::time::Duration::from_secs(5)),
+            (
+                vec![Range {
+                    start: 200_002,
+                    end: 200_004
+                }],
+                true
+            )
+        );
     }
 
     #[test]

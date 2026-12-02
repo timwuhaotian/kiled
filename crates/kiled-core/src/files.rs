@@ -50,7 +50,11 @@ pub enum LoadError {
 
 /// What a file looked like when it was last read or written, to notice changes made
 /// elsewhere.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Two stamps are equal when all but [`Stamp::contents`] are: a ctime that moved means
+/// *something* changed. [`disk_state`] then reads the file to tell whether it was the
+/// contents.
+#[derive(Clone, Copy, Debug)]
 pub struct Stamp {
     /// Modification time.
     pub modified: Option<SystemTime>,
@@ -64,7 +68,20 @@ pub struct Stamp {
     /// modification time no program can set it back (`cp -p`, `rsync -t`, `touch -r`), so
     /// a same-length change made under the old modification time still shows.
     pub ctime: (i64, i64),
+    /// A hash of the contents read or written, when known. Metadata alone moves ctime
+    /// (an extended attribute macOS or Dropbox sets, a `chmod`): the contents then tell
+    /// whether the file really changed.
+    pub contents: Option<u64>,
 }
+
+impl PartialEq for Stamp {
+    fn eq(&self, other: &Self) -> bool {
+        (self.modified, self.len, self.dev, self.ino, self.ctime)
+            == (other.modified, other.len, other.dev, other.ino, other.ctime)
+    }
+}
+
+impl Eq for Stamp {}
 
 impl Stamp {
     fn of(meta: &fs::Metadata) -> Self {
@@ -74,8 +91,55 @@ impl Stamp {
             dev: meta.dev(),
             ino: meta.ino(),
             ctime: (meta.ctime(), meta.ctime_nsec()),
+            contents: None,
         }
     }
+
+    /// This stamp, for a file holding `bytes`.
+    fn holding(self, bytes: &[u8]) -> Self {
+        Self {
+            contents: Some(hash(bytes)),
+            ..self
+        }
+    }
+
+    /// The same file, as far as anything but its ctime and contents says.
+    fn same_but_ctime(&self, other: &Self) -> bool {
+        (self.modified, self.len, self.dev, self.ino)
+            == (other.modified, other.len, other.dev, other.ino)
+    }
+}
+
+/// A hash of `bytes`, to tell whether a file's contents changed. Not for anyone trying to
+/// fool it: only to see through a ctime moved by metadata.
+fn hash(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// Whether the file at `path` is still `stamp`'s file and holds what it held then.
+fn holds(path: &Path, stamp: &Stamp) -> bool {
+    let Some(contents) = stamp.contents else {
+        return false;
+    };
+    // As in `load_file`: something else swapped in meanwhile must not block the open.
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let same = file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && Stamp::of(&meta).same_but_ctime(stamp));
+    let mut bytes = Vec::with_capacity(usize::try_from(stamp.len).unwrap_or(0));
+    same && (&file)
+        .take(stamp.len.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_ok_and(|read| read as u64 == stamp.len && hash(&bytes) == contents)
 }
 
 /// The file's stamp now.
@@ -99,11 +163,15 @@ pub enum DiskState {
 
 /// How `path` compares with `stamp`, its stamp when last read or written (`None`: it
 /// never was). A file that can't be looked at for another reason (a folder on the way
-/// made unreadable) counts as unchanged, as nothing can be said about it.
+/// made unreadable) counts as unchanged, as nothing can be said about it. A file whose
+/// ctime alone moved is read, and counts as unchanged if it holds what it did.
 #[must_use]
 pub fn disk_state(path: &Path, stamp: &Option<Stamp>) -> DiskState {
     match (self::stamp(path), stamp) {
         (Ok(now), Some(then)) if now == *then => DiskState::Unchanged,
+        (Ok(now), Some(then)) if now.same_but_ctime(then) && holds(path, then) => {
+            DiskState::Unchanged
+        }
         (Ok(_), _) => DiskState::Changed,
         (Err(err), _)
             if matches!(
@@ -143,6 +211,12 @@ pub fn load(path: &Path) -> Result<(String, Stamp), LoadError> {
 /// As [`load`].
 pub fn load_file(path: &Path) -> Result<Loaded, LoadError> {
     let target = follow_links(path)?;
+    // Opening a device may do something by itself (a serial port's lines go up), so what
+    // isn't a regular file is refused before it is opened; the check after opening stays,
+    // for one swapped in between.
+    if !fs::metadata(&target)?.is_file() {
+        return Err(LoadError::NotAFile);
+    }
     // Opened once, and everything is asked of that one open file, so a file swapped in
     // between can't be checked as one and read as another. Without `O_NONBLOCK` opening a
     // named pipe would wait for a writer; for a regular file it changes nothing.
@@ -169,6 +243,7 @@ pub fn load_file(path: &Path) -> Result<Loaded, LoadError> {
     if bytes.iter().take(8000).any(|&byte| byte == 0) {
         return Err(LoadError::Binary);
     }
+    let stamp = stamp.holding(&bytes);
     let text = String::from_utf8(bytes).map_err(|_| LoadError::NotUtf8)?;
     Ok(Loaded {
         text,
@@ -200,7 +275,7 @@ pub fn save(path: &Path, contents: &str) -> io::Result<Stamp> {
     }
     match saved.stamp {
         Some(stamp) => Ok(stamp),
-        None => stamp(&saved.target),
+        None => stamp(&saved.target).map(|stamp| stamp.holding(contents.as_bytes())),
     }
 }
 
@@ -264,7 +339,7 @@ pub fn save_file(path: &Path, contents: &str, target: Option<&Path>) -> io::Resu
         None => (overwrite(&path, contents)?, None),
     };
     Ok(Saved {
-        stamp,
+        stamp: stamp.map(|stamp| stamp.holding(contents.as_bytes())),
         target: path,
         warning,
     })
@@ -627,8 +702,13 @@ pub fn rename_entry(from: &Path, name: &str) -> io::Result<PathBuf> {
     // Links are entries like any other here: renaming one renames the link.
     let source = fs::symlink_metadata(from)?;
     match fs::symlink_metadata(&to) {
-        // The same entry under another case of its name, on a case-insensitive volume.
-        Ok(existing) if existing.ino() == source.ino() && existing.dev() == source.dev() => {
+        // The same entry under another case of its name, on a case-insensitive volume. A
+        // hard link to the same file is another entry: renaming onto it would do nothing.
+        Ok(existing)
+            if existing.ino() == source.ino()
+                && existing.dev() == source.dev()
+                && (source.nlink() == 1 || same_but_case(from, name)) =>
+        {
             fs::rename(from, &to)?;
         }
         Ok(_) => return Err(already_exists(name)),
@@ -641,6 +721,13 @@ pub fn rename_entry(from: &Path, name: &str) -> io::Result<PathBuf> {
         Err(err) => return Err(err),
     }
     Ok(to)
+}
+
+/// Whether `name` is `from`'s name but for its case.
+fn same_but_case(from: &Path, name: &str) -> bool {
+    from.file_name()
+        .and_then(|old| old.to_str())
+        .is_some_and(|old| old.to_lowercase() == name.to_lowercase())
 }
 
 /// Renames `from` to `to` if nothing is there, in one step so that an entry made there
@@ -790,6 +877,18 @@ mod tests {
     }
 
     #[test]
+    fn load_should_refuse_what_isnt_a_file_without_opening_it() {
+        let dir = scratch("unopenable");
+        let locked = dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        // A folder that can't be opened: refused for what it is, not for the open failing.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = load(&locked);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(result, Err(LoadError::NotAFile)));
+    }
+
+    #[test]
     fn load_file_should_stamp_the_file_read_and_tell_where_links_lead() {
         let dir = scratch("load-file");
         let target = dir.join("target.rs");
@@ -828,6 +927,56 @@ mod tests {
             (after.modified, after.len, after == before),
             (before.modified, before.len, false)
         );
+    }
+
+    #[test]
+    fn disk_state_should_read_a_file_whose_ctime_alone_moved() {
+        let dir = scratch("ctime-only");
+        let path = dir.join("a.rs");
+        fs::write(&path, "aaa").unwrap();
+        let first = load_file(&path).unwrap().stamp;
+        let loaded = Some(first);
+        let modified = first.modified.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Metadata alone, as LaunchServices' `com.apple.lastuseddate#PS` or a `chmod`.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let metadata_only = (stamp(&path).unwrap() == first, disk_state(&path, &loaded));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Same length, old modification time put back: still a change.
+        fs::write(&path, "bbb").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        // A stamp that never knew the contents can't tell.
+        let unknown = Some(Stamp {
+            contents: None,
+            ..first
+        });
+        assert_eq!(
+            (
+                metadata_only,
+                disk_state(&path, &loaded),
+                disk_state(&path, &unknown)
+            ),
+            (
+                (false, DiskState::Unchanged),
+                DiskState::Changed,
+                DiskState::Changed
+            )
+        );
+    }
+
+    #[test]
+    fn disk_state_should_see_through_metadata_set_after_a_save() {
+        let dir = scratch("ctime-after-save");
+        let path = dir.join("a.rs");
+        let saved = Some(save(&path, "aaa").unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(disk_state(&path, &saved), DiskState::Unchanged);
     }
 
     #[test]
@@ -1338,6 +1487,19 @@ mod tests {
                 "a".to_owned(),
                 "b".to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn rename_entry_should_refuse_a_hard_link_to_the_same_file() {
+        let dir = scratch("rename-hard-link");
+        let from = dir.join("a.txt");
+        fs::write(&from, "kept").unwrap();
+        fs::hard_link(&from, dir.join("b.txt")).unwrap();
+        let err = rename_entry(&from, "b.txt").unwrap_err();
+        assert_eq!(
+            (err.kind(), from.exists(), dir.join("b.txt").exists()),
+            (io::ErrorKind::AlreadyExists, true, true)
         );
     }
 

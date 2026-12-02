@@ -147,14 +147,21 @@ impl Step {
     }
 }
 
-/// How the file is saved: its line ending, and whether it has a BOM.
-type Format = (LineEnding, bool);
+/// How the file was: its line ending, whether it has a BOM, and whether its line breaks
+/// were mixed.
+type Format = (LineEnding, bool, bool);
+
+/// What `selections` cost to keep in undo: a thousand cursors on a step held twice weigh
+/// as much as the text they type.
+fn selections_bytes(selections: &Selections) -> usize {
+    selections.len() * std::mem::size_of::<Selection>()
+}
 
 /// One undo step: the changes, and the selections on either side of them.
 #[derive(Debug)]
 struct Entry {
     steps: Vec<Step>,
-    /// What its steps hold, for the undo size cap.
+    /// What its steps and selections hold, for the undo size cap.
     bytes: usize,
     /// A reload's file format before and after it, which undo and redo put back.
     formats: Option<[Format; 2]>,
@@ -368,17 +375,7 @@ impl Document {
         kind: EditKind,
         place: impl FnOnce(&[Change], &Selections) -> Selections,
     ) -> bool {
-        // The text holds `\n` only; a `\r` from a paste, a formatter or a completion would
-        // save as `\r\r\n` in a CRLF file.
-        let changes = edit::coalesce(
-            changes
-                .into_iter()
-                .map(|change| Change {
-                    text: text::normalize_breaks(&change.text),
-                    ..change
-                })
-                .collect(),
-        );
+        let changes = self.normalize_changes(edit::coalesce(changes));
         if changes.is_empty() {
             return false;
         }
@@ -410,6 +407,36 @@ impl Document {
             starts_word,
         );
         true
+    }
+
+    /// `changes` (coalesced) with their line breaks as `\n`. The text holds `\n` only; a `\r`
+    /// from a paste, a formatter or a completion would save as `\r\r\n` in a CRLF file. A
+    /// trailing `\r` that lands right before a `\n` (a formatter's minimal edit turning `\n`
+    /// into `\r\n`) is half of that one break, so it goes rather than becoming another.
+    fn normalize_changes(&self, mut changes: Vec<Change>) -> Vec<Change> {
+        for index in 0..changes.len() {
+            if !changes[index].text.contains('\r') {
+                continue;
+            }
+            let end = changes[index].range.end;
+            let following = match changes.get(index + 1) {
+                Some(next) if next.range.start == end => next
+                    .text
+                    .chars()
+                    .next()
+                    .or_else(|| self.rope.get_char(next.range.end)),
+                _ => self.rope.get_char(end),
+            };
+            let change = &mut changes[index];
+            if following == Some('\n') && change.text.ends_with('\r') {
+                change.text.pop();
+            }
+            if change.text.contains('\r') {
+                change.text = text::normalize_breaks(&change.text);
+            }
+        }
+        changes.retain(|change| !change.is_noop());
+        changes
     }
 
     /// Makes `changes` to the text, the tree and the diagnostics; logs them for the server
@@ -470,7 +497,6 @@ impl Document {
         self.next_revision += 1;
         let at_saved = self.revision == self.saved;
         let bytes = step.bytes();
-        self.undo_bytes += bytes;
         match self.undo.back_mut() {
             Some(last)
                 if kind != EditKind::Other
@@ -482,22 +508,29 @@ impl Document {
                     && now.duration_since(last.at) < COALESCE_WITHIN =>
             {
                 last.steps.push(step);
-                last.bytes += bytes;
+                let added = bytes + selections_bytes(&after);
+                let dropped = selections_bytes(&last.after);
+                last.bytes = last.bytes + added - dropped;
+                self.undo_bytes = self.undo_bytes + added - dropped;
                 last.after = after;
                 last.at = now;
                 last.revision_after = revision;
             }
-            _ => self.undo.push_back(Entry {
-                steps: vec![step],
-                bytes,
-                formats: None,
-                before,
-                after,
-                kind,
-                at: now,
-                revision_before: self.revision,
-                revision_after: revision,
-            }),
+            _ => {
+                let bytes = bytes + selections_bytes(&before) + selections_bytes(&after);
+                self.undo_bytes += bytes;
+                self.undo.push_back(Entry {
+                    steps: vec![step],
+                    bytes,
+                    formats: None,
+                    before,
+                    after,
+                    kind,
+                    at: now,
+                    revision_before: self.revision,
+                    revision_after: revision,
+                });
+            }
         }
         self.revision = revision;
         self.trim_undo(UNDO_ENTRIES, UNDO_BYTES);
@@ -524,9 +557,10 @@ impl Document {
         for step in entry.steps.iter().rev() {
             self.apply(&step.inverse, true);
         }
-        if let Some([(line_ending, bom), _]) = entry.formats {
+        if let Some([(line_ending, bom, mixed), _]) = entry.formats {
             self.line_ending = line_ending;
             self.bom = bom;
+            self.mixed = mixed;
         }
         self.set_selections(entry.before.clone());
         self.revision = entry.revision_before;
@@ -543,9 +577,10 @@ impl Document {
         for step in &entry.steps {
             self.apply(&step.forward, true);
         }
-        if let Some([_, (line_ending, bom)]) = entry.formats {
+        if let Some([_, (line_ending, bom, mixed)]) = entry.formats {
             self.line_ending = line_ending;
             self.bom = bom;
+            self.mixed = mixed;
         }
         self.set_selections(entry.after.clone());
         self.revision = entry.revision_after;
@@ -569,7 +604,7 @@ impl Document {
             ending: line_ending,
             mixed,
         } = text::normalize_reporting(text);
-        let format_before = (self.line_ending, self.bom);
+        let format_before = (self.line_ending, self.bom, self.mixed);
         if self.rope != text.as_str() {
             let len = len_chars(&text);
             let change = self.diff(&text, len);
@@ -583,7 +618,7 @@ impl Document {
                 after
             });
             if recorded && let Some(entry) = self.undo.back_mut() {
-                entry.formats = Some([format_before, (line_ending, bom)]);
+                entry.formats = Some([format_before, (line_ending, bom, mixed)]);
             }
         }
         self.line_ending = line_ending;
@@ -730,6 +765,19 @@ impl Document {
                 after
             },
         );
+        // `selected` counts chars of `text` as given: with its breaks made `\n` it is
+        // shorter, so the range is counted again in the text that goes in.
+        let selected = selected.map(|selected| {
+            let normalized = |offset: usize| {
+                let prefix: String = text.chars().take(offset).collect();
+                len_chars(&text::normalize_breaks(&prefix))
+            };
+            if text.contains('\r') {
+                normalized(selected.start)..normalized(selected.end)
+            } else {
+                selected
+            }
+        });
         let text = text::normalize_breaks(text);
         self.apply(&[Change::insert(at, text.as_str())], false);
         let chars = len_chars(&text);
@@ -1236,6 +1284,88 @@ mod tests {
                 LineEnding::Crlf,
                 "\u{feff}new\r\n".to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn a_lone_cr_before_a_line_break_should_join_it_not_add_one() {
+        let mut doc = doc("a\r\nb\r\n");
+        // A formatter's minimal edit turning `\n` into `\r\n`: a `\r` before the break.
+        doc.transact(
+            vec![Change::insert(1, "\r")],
+            EditKind::Other,
+            |_, before| before.clone(),
+        );
+        let alone = doc.text_for_save();
+        // The `\n` it joins may come from the next change instead.
+        doc.transact(
+            vec![
+                Change {
+                    range: 0..1,
+                    text: "z\r".into(),
+                },
+                Change {
+                    range: 1..2,
+                    text: "\nq".into(),
+                },
+            ],
+            EditKind::Other,
+            |_, before| before.clone(),
+        );
+        assert_eq!(
+            (alone, doc.text_for_save()),
+            ("a\r\nb\r\n".to_owned(), "z\r\nqb\r\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_lone_cr_elsewhere_should_still_be_a_line_break() {
+        let mut doc = doc("ab");
+        doc.transact(
+            vec![Change::insert(1, "\r")],
+            EditKind::Other,
+            |_, before| before.clone(),
+        );
+        assert_eq!(text(&doc), "a\nb");
+    }
+
+    #[test]
+    fn undo_size_should_count_the_selections_kept() {
+        let mut doc = doc(&"x\n".repeat(1000));
+        let cursors = (0..1000).map(|line| Selection::cursor(line * 2)).collect();
+        doc.set_selections(Selections::from_vec(cursors, 1000));
+        type_at_cursors(&mut doc, "a");
+        let one = doc.undo_bytes;
+        type_at_cursors(&mut doc, "b");
+        let selection = std::mem::size_of::<Selection>();
+        assert_eq!(
+            (one >= 2 * 1000 * selection, doc.undo_bytes - one),
+            (true, 1000)
+        );
+    }
+
+    #[test]
+    fn undoing_a_reload_should_bring_back_the_mixed_endings_flag() {
+        let mut doc = doc("a\r\nb\n");
+        doc.reload("c\nd\n");
+        let reloaded = doc.had_mixed_endings();
+        doc.undo();
+        let undone = doc.had_mixed_endings();
+        doc.redo();
+        assert_eq!(
+            (reloaded, undone, doc.had_mixed_endings()),
+            (false, true, false)
+        );
+    }
+
+    #[test]
+    fn set_marked_should_count_the_selected_range_in_the_text_that_goes_in() {
+        let mut doc = doc("");
+        doc.set_marked(None, "a\r\nb", Some(3..4));
+        let primary = *doc.selections().primary();
+        assert_eq!(
+            (text(&doc), primary.anchor, primary.head),
+            ("a\nb".to_owned(), 2, 3)
         );
     }
 
