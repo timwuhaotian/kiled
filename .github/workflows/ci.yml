@@ -14,26 +14,89 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The login-shell PATH lookup (kiled-core's lsp/env.rs) runs $SHELL, as macOS gives every user:
+  # zsh, the default.
+  SHELL: /bin/zsh
+  # The nightly that rustfmt.toml's import options are checked with. Keep it in step with
+  # CONTRIBUTING.md; move it forward by hand, and reformat in the same commit.
+  NIGHTLY: nightly-2026-11-08
 
+# Actions are pinned to commits (the tag in the comment); dependabot moves them monthly.
 jobs:
   check:
     # Apple silicon, like every Kiled build.
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: ${{ env.NIGHTLY }}
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # GPUI compiles its Metal shaders at build time; newer Xcodes ship the compiler apart.
       - name: Metal toolchain
         run: xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
       # rustfmt.toml uses nightly-only import options.
-      - run: cargo +nightly fmt --all --check
+      - run: cargo +${{ env.NIGHTLY }} fmt --all --check
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       # The latency measurement and the real-server tests are opt-in (--ignored).
       - run: cargo +stable test --workspace --locked
+      # The app bundle a user would get, minus the Developer ID signature: the script, the icon,
+      # the notices and a well-formed Info.plist.
+      - name: Bundle
+        run: |
+          sh scripts/bundle.sh debug
+          plutil -lint target/debug/Kiled.app/Contents/Info.plist
+          test -s target/debug/Kiled.app/Contents/Resources/THIRD-PARTY-LICENSES.html
+
+  msrv:
+    # rust-version in Cargo.toml: what CONTRIBUTING.md promises builds Kiled.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.94"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Metal toolchain
+        run: xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+      - run: cargo +1.94 check --workspace --all-targets --locked
+
+  audit:
+    # Reads only Cargo.lock against the RustSec advisories, so any runner will do.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-audit
+      # Any advisory fails, warnings included, except these. Each comes in through the vendored
+      # gpui (vendor/gpui, pinned with Kil's change; DESIGN.md §2, §12) and has no fixed version
+      # we can move to without gpui. Drop an ID once `cargo audit` stops reporting it.
+      #   RUSTSEC-2026-0183, -0184  git2 unsound (Remote::list and friends), linked by gpui_util;
+      #                             Kiled has no git code and never calls it.
+      #   RUSTSEC-2025-0052         async-std discontinued (gpui_http_client's zed-async-tar)
+      #   RUSTSEC-2026-0441         pin-utils unmaintained (async-std)
+      #   RUSTSEC-2024-0384         instant unmaintained (fastrand 1, via gpui_util)
+      #   RUSTSEC-2024-0436         paste unmaintained (metal, core-video)
+      #   RUSTSEC-2026-0173         proc-macro-error2 unmaintained (stacksafe-macro)
+      #   RUSTSEC-2025-0134         rustls-pemfile unmaintained (zed-reqwest)
+      #   RUSTSEC-2026-0206         rustybuzz unmaintained (usvg, gpui's SVG rendering)
+      #   RUSTSEC-2026-0192         ttf-parser unmaintained (same)
+      #   RUSTSEC-2026-0370, -0371, -0372  zvariant, zbus_names, zvariant_derive unmaintained
+      #                             (zbus, gpui's Linux portal code; locked, never built for macOS)
+      - run: >-
+          cargo audit --deny warnings
+          --ignore RUSTSEC-2026-0183 --ignore RUSTSEC-2026-0184
+          --ignore RUSTSEC-2025-0052 --ignore RUSTSEC-2026-0441
+          --ignore RUSTSEC-2024-0384 --ignore RUSTSEC-2024-0436
+          --ignore RUSTSEC-2026-0173 --ignore RUSTSEC-2025-0134
+          --ignore RUSTSEC-2026-0206 --ignore RUSTSEC-2026-0192
+          --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372

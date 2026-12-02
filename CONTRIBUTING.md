@@ -27,7 +27,12 @@ cargo test --workspace --locked
 ```
 
 With Homebrew's `cargo` first on `PATH`, `+nightly` isn't understood; use
-`rustup run nightly cargo fmt --all` instead. Two kinds of tests are opt-in: the typing
+`rustup run nightly cargo fmt --all` instead. CI pins the nightly to a date (`NIGHTLY` in
+[`ci.yml`](.github/workflows/ci.yml), now `nightly-2026-11-08`); if your nightly formats
+something differently, check with that one (`rustup toolchain install nightly-2026-11-08
+--component rustfmt`, then `cargo +nightly-2026-11-08 fmt --all`). CI also builds with Rust
+1.94 (the minimum), checks `scripts/bundle.sh debug`, and audits `Cargo.lock` with
+`cargo audit`. Two kinds of tests are opt-in: the typing
 latency measurement (`--test latency`, in release) and the tests against real language
 servers (`--test servers`), which skip any server that isn't installed.
 
