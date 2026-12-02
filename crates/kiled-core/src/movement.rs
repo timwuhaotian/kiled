@@ -25,18 +25,20 @@ fn class(ch: char) -> Class {
     }
 }
 
-fn char_at(rope: &Rope, offset: usize) -> Option<char> {
+/// The char at `offset`, if there is one.
+pub(crate) fn char_at(rope: &Rope, offset: usize) -> Option<char> {
     (offset < rope.len_chars()).then(|| rope.char(offset))
 }
 
-fn char_before(rope: &Rope, offset: usize) -> Option<char> {
+/// The char before `offset`, if there is one.
+pub(crate) fn char_before(rope: &Rope, offset: usize) -> Option<char> {
     offset.checked_sub(1).map(|before| rope.char(before))
 }
 
-/// One char left; a selection collapses to its start instead, unless extending.
+/// One char left; a selection collapses to its start instead, unless extending. Takes the
+/// text only to match [`right`]'s signature.
 #[must_use]
-pub fn left(rope: &Rope, selection: &Selection, extend: bool) -> usize {
-    let _ = rope;
+pub fn left(_rope: &Rope, selection: &Selection, extend: bool) -> usize {
     if !extend && !selection.is_empty() {
         selection.start()
     } else {
@@ -106,6 +108,13 @@ pub fn home(rope: &Rope, offset: usize) -> usize {
     let first = start + text::leading_whitespace(rope, line).chars().count();
     let first = first.min(text::line_end(rope, line));
     if offset == first { start } else { first }
+}
+
+/// The line's start, column 1, whatever its indentation: ⌃A, as VS Code's
+/// `cursorLineStart`.
+#[must_use]
+pub fn line_start(rope: &Rope, offset: usize) -> usize {
+    rope.line_to_char(rope.char_to_line(offset))
 }
 
 /// The end of the line, before its line break.
@@ -189,6 +198,12 @@ mod tests {
     fn home_should_toggle_between_the_first_non_blank_and_the_start() {
         let rope = Rope::from("    let x\n");
         assert_eq!((home(&rope, 8), home(&rope, 4), home(&rope, 2)), (4, 0, 4));
+    }
+
+    #[test]
+    fn line_start_should_ignore_the_indentation() {
+        let rope = Rope::from("a\n    let x\n");
+        assert_eq!((line_start(&rope, 8), line_start(&rope, 4)), (2, 2));
     }
 
     #[test]

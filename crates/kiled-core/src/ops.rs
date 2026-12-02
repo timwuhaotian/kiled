@@ -1,14 +1,14 @@
 //! The editing commands, as VS Code has them, applied at every selection at once
 //! (DESIGN.md §4.3). Each reduces to one [`Document::transact`], so it undoes in one step.
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use ropey::Rope;
 
 use crate::{
     document::{Document, EditKind},
     edit::{self, Bias, Change, len_chars},
-    movement,
+    movement::{self, char_at, char_before},
     search::{self, Query},
     selection::{Selection, Selections},
     text::{self, Indent, is_word_char},
@@ -67,23 +67,43 @@ fn edit_each(
         })
         .collect();
     doc.transact(changes, kind, |changes, before| {
+        // Mapped in two sorted batches, one pass over the changes each: with a thousand
+        // cursors, mapping each offset on its own walks the changes a thousand times.
+        let starts: Vec<usize> = planned
+            .iter()
+            .filter_map(|(_, edit)| edit.as_ref().map(|edit| edit.range.start))
+            .collect();
+        let ends: Vec<usize> = planned
+            .iter()
+            .filter(|(_, edit)| edit.is_none())
+            .flat_map(|(selection, _)| [selection.start(), selection.end()])
+            .collect();
+        let mut starts = edit::map_sorted(changes, &starts, Bias::Before).into_iter();
+        let mut ends = edit::map_sorted(changes, &ends, Bias::After).into_iter();
         let selections = planned
             .iter()
-            .map(|(selection, edit)| match edit {
-                Some(edit) => {
-                    let start = edit::map(changes, edit.range.start, Bias::Before);
-                    Selection {
+            .map(|(selection, edit)| {
+                if let Some(edit) = edit {
+                    let start = starts.next().unwrap_or_default();
+                    return Selection {
                         anchor: start + edit.anchor,
                         head: start + edit.head,
                         goal: None,
                         id: selection.id,
-                    }
+                    };
                 }
-                None => Selection {
-                    anchor: edit::map(changes, selection.anchor, Bias::After),
-                    head: edit::map(changes, selection.head, Bias::After),
+                let low = ends.next().unwrap_or_default();
+                let high = ends.next().unwrap_or_default();
+                let (anchor, head) = if selection.reversed() {
+                    (high, low)
+                } else {
+                    (low, high)
+                };
+                Selection {
+                    anchor,
+                    head,
                     ..*selection
-                },
+                }
             })
             .collect();
         Selections::from_vec(selections, before.next_id())
@@ -171,14 +191,6 @@ fn is_closer(ch: char, quotes: &str) -> bool {
     BRACKETS.iter().any(|(_, close)| *close == ch) || quotes.contains(ch)
 }
 
-fn char_at(rope: &Rope, offset: usize) -> Option<char> {
-    (offset < rope.len_chars()).then(|| rope.char(offset))
-}
-
-fn char_before(rope: &Rope, offset: usize) -> Option<char> {
-    offset.checked_sub(1).map(|before| rope.char(before))
-}
-
 /// The text of `line` before `offset`, when it is all blanks (and not empty).
 fn blank_before(rope: &Rope, offset: usize) -> Option<(usize, String)> {
     let line_start = rope.line_to_char(rope.char_to_line(offset));
@@ -202,9 +214,16 @@ fn outdented(indent: &str, unit: Indent) -> String {
 
 /// Types one char as VS Code does: brackets and the language's quotes close themselves
 /// before blanks and closers, wrap a selection, and are typed over when already there; a
-/// closing bracket on a blank line outdents it.
+/// closing bracket on a blank line outdents it, in a language that indents after its opener.
 pub fn type_char(doc: &mut Document, ch: char) -> bool {
     let quotes = doc.language().map_or("", |language| language.quotes);
+    // VS Code outdents only through a language's decrease-indent rule; the mirror of
+    // `indent_after` is ours. Plain text has none, so `)` there is just typed.
+    let outdents = doc.language().is_some_and(|language| {
+        BRACKETS
+            .iter()
+            .any(|(open, close)| *close == ch && language.indent_after.contains(*open))
+    });
     let unit = doc.indent();
     let rope = doc.rope();
     let type_over = is_closer(ch, quotes)
@@ -255,7 +274,7 @@ pub fn type_char(doc: &mut Document, ch: char) -> bool {
             }
         }
         if selection.is_empty()
-            && BRACKETS.iter().any(|(_, close)| *close == ch)
+            && outdents
             && let Some((line_start, before)) = blank_before(rope, selection.head)
         {
             return Some(Edit::replace(
@@ -275,7 +294,11 @@ pub fn newline(doc: &mut Document) -> bool {
     let openers = doc
         .language()
         .map_or("{[(", |language| language.indent_after);
+    let mut previous_end = 0;
     edit_each(doc, EditKind::Other, |rope, selection| {
+        // The trim below never reaches back past the cursor before: two cursors in one
+        // blank line would otherwise overlap and merge into one garbled edit.
+        let floor = std::mem::replace(&mut previous_end, selection.end());
         let line = rope.char_to_line(selection.start());
         let line_start = rope.line_to_char(line);
         let before = rope.slice(line_start..selection.start()).to_string();
@@ -296,7 +319,7 @@ pub fn newline(doc: &mut Document) -> bool {
             text.push_str(&indent);
         }
         let range = if before.trim().is_empty() {
-            line_start..selection.end()
+            line_start.max(floor)..selection.end()
         } else {
             selection.range()
         };
@@ -411,13 +434,25 @@ fn is_blank(rope: &Rope, line: usize) -> bool {
     rope.line(line).chars().all(char::is_whitespace)
 }
 
-/// Tab: indents the covered lines when any selection is non-empty (VS Code never
-/// replaces a selection with Tab); otherwise types an indent to the next stop.
+/// Whether Tab indents a selection's lines rather than typing over it: as in VS Code, when
+/// it spans lines or holds a whole line.
+fn tab_indents(rope: &Rope, selection: &Selection) -> bool {
+    if selection.is_empty() {
+        return false;
+    }
+    let line = rope.char_to_line(selection.start());
+    line != rope.char_to_line(selection.end())
+        || (selection.start() == rope.line_to_char(line)
+            && selection.end() == text::line_end(rope, line))
+}
+
+/// Tab: indents the covered lines when a selection spans lines or holds a whole one;
+/// otherwise types an indent to the next stop over every selection, as VS Code does.
 pub fn tab(doc: &mut Document) -> bool {
     if doc
         .selections()
         .iter()
-        .any(|selection| !selection.is_empty())
+        .any(|selection| tab_indents(doc.rope(), selection))
     {
         return indent_lines(doc);
     }
@@ -519,17 +554,23 @@ fn block_text(rope: &Rope, lines: Range<usize>) -> String {
     rope.slice(start..end).to_string()
 }
 
-/// Alt-Up / Alt-Down: the covered lines swap with the line above or below them.
+/// Alt-Up / Alt-Down: the covered lines swap with the line above or below them. A block
+/// already at the text's edge stays; the others still move, as in VS Code.
 pub fn move_lines(doc: &mut Document, up: bool) -> bool {
     let rope = doc.rope();
-    let blocks = line_blocks(doc);
     let last_line = rope.len_lines() - 1;
-    let blocked = if up {
-        blocks.first().is_none_or(|block| block.start == 0)
-    } else {
-        blocks.last().is_none_or(|block| block.end > last_line)
-    };
-    if blocked {
+    // Blocks are at least a line apart, so moving each by one never collides.
+    let blocks: Vec<Range<usize>> = line_blocks(doc)
+        .into_iter()
+        .filter(|block| {
+            if up {
+                block.start > 0
+            } else {
+                block.end <= last_line
+            }
+        })
+        .collect();
+    if blocks.is_empty() {
         return false;
     }
     let mut changes = Vec::new();
@@ -626,14 +667,15 @@ pub fn copy_lines(doc: &mut Document, down: bool) -> bool {
 }
 
 /// Cmd-Shift-K: deletes the covered lines; each cursor ends up at its column on the line
-/// that took their place.
+/// that took their place. Cursors on one line become one.
 pub fn delete_lines(doc: &mut Document) -> bool {
-    let rope = doc.rope();
+    let rope = doc.rope().clone();
     let tab = doc.indent().width;
-    let columns: Vec<usize> = doc
+    // Keyed by id, not by position: selections that merge would shift every later index.
+    let columns: HashMap<u64, usize> = doc
         .selections()
         .iter()
-        .map(|selection| text::column(rope, selection.head, tab))
+        .map(|selection| (selection.id, text::column(&rope, selection.head, tab)))
         .collect();
     let len = rope.len_chars();
     let changes = line_blocks(doc)
@@ -643,32 +685,39 @@ pub fn delete_lines(doc: &mut Document) -> bool {
             if block.end < rope.len_lines() {
                 Change::delete(start..rope.line_to_char(block.end))
             } else if block.start > 0 {
-                Change::delete(text::line_end(rope, block.start - 1)..len)
+                Change::delete(text::line_end(&rope, block.start - 1)..len)
             } else {
                 Change::delete(0..len)
             }
         })
         .collect();
-    let deleted = doc.transact(changes, EditKind::Other, |changes, before| {
+    // Placed inside the transaction, so undo and redo restore these same cursors.
+    doc.transact(changes, EditKind::Other, |changes, before| {
+        let mut after_rope = rope.clone();
+        for change in changes.iter().rev() {
+            after_rope.remove(change.range.clone());
+        }
+        let heads: Vec<usize> = before.iter().map(|selection| selection.head).collect();
+        let mut mapped = edit::map_sorted(changes, &heads, Bias::Before).into_iter();
+        // (Where a cursor's line went, where it then landed): later cursors from the same
+        // line land with the first, and merge into it.
+        let mut previous: Option<(usize, usize)> = None;
         let mut after = before.clone();
         after.map(|selection| {
-            selection.moved(edit::map(changes, selection.head, Bias::Before), false)
+            let base = mapped.next().unwrap_or_default();
+            let head = match previous {
+                Some((at, head)) if at == base => head,
+                _ => {
+                    let col = columns.get(&selection.id).copied().unwrap_or(0);
+                    let line = after_rope.char_to_line(base);
+                    text::offset_at_column(&after_rope, line, col, tab)
+                }
+            };
+            previous = Some((base, head));
+            selection.moved(head, false)
         });
         after
-    });
-    if deleted {
-        let rope = doc.rope().clone();
-        let mut selections = doc.selections().clone();
-        let mut index = 0;
-        selections.map(|selection| {
-            let col = columns.get(index).copied().unwrap_or(0);
-            index += 1;
-            let line = rope.char_to_line(selection.head);
-            selection.moved(text::offset_at_column(&rope, line, col, tab), false)
-        });
-        doc.set_selections(selections);
-    }
-    deleted
+    })
 }
 
 /// Cmd-Enter / Cmd-Shift-Enter: a new line below (or above) each cursor's line, indented
@@ -678,33 +727,53 @@ pub fn insert_line(doc: &mut Document, below: bool) -> bool {
     let openers = doc
         .language()
         .map_or("{[(", |language| language.indent_after);
+    // The line's edit so far: a second cursor on it adds no second line, only joins the
+    // first on the new one.
+    let mut done: Option<(usize, Range<usize>, usize)> = None;
     edit_each(doc, EditKind::Other, |rope, selection| {
         let line = rope.char_to_line(selection.head);
-        let mut indent = text::leading_whitespace(rope, line);
-        if below {
-            let end = text::line_end(rope, line);
-            let opens = rope
-                .slice(rope.line_to_char(line)..end)
-                .to_string()
-                .trim_end()
-                .chars()
-                .last()
-                .is_some_and(|ch| openers.contains(ch));
-            if opens {
-                indent.push_str(&unit.unit());
-            }
-            Some(Edit::replace(end..end, format!("\n{indent}")))
-        } else {
-            let start = rope.line_to_char(line);
-            let len = len_chars(&indent);
-            Some(Edit {
-                range: start..start,
-                text: format!("{indent}\n"),
-                anchor: len,
-                head: len,
-            })
+        if let Some((done_line, range, cursor)) = &done
+            && *done_line == line
+        {
+            return Some(Edit {
+                range: range.start..range.start,
+                text: String::new(),
+                anchor: *cursor,
+                head: *cursor,
+            });
         }
+        let edit = new_line_at(rope, line, below, unit, openers);
+        done = Some((line, edit.range.clone(), edit.head));
+        Some(edit)
     })
+}
+
+/// [`insert_line`]'s edit for one line.
+fn new_line_at(rope: &Rope, line: usize, below: bool, unit: Indent, openers: &str) -> Edit {
+    let mut indent = text::leading_whitespace(rope, line);
+    if below {
+        let end = text::line_end(rope, line);
+        let opens = rope
+            .slice(rope.line_to_char(line)..end)
+            .to_string()
+            .trim_end()
+            .chars()
+            .last()
+            .is_some_and(|ch| openers.contains(ch));
+        if opens {
+            indent.push_str(&unit.unit());
+        }
+        Edit::replace(end..end, format!("\n{indent}"))
+    } else {
+        let start = rope.line_to_char(line);
+        let len = len_chars(&indent);
+        Edit {
+            range: start..start,
+            text: format!("{indent}\n"),
+            anchor: len,
+            head: len,
+        }
+    }
 }
 
 /// Cmd-A.
@@ -769,17 +838,19 @@ pub enum NextOccurrence {
     None,
 }
 
-fn occurrences(doc: &Document, needle: &str, whole_word: bool) -> Vec<Range<usize>> {
+/// `needle` as a case-sensitive literal, whole-word or not.
+fn literal(needle: &str, whole_word: bool) -> Option<regex::Regex> {
     let query = Query {
         text: needle.to_owned(),
         case_sensitive: true,
         whole_word,
         regex: false,
     };
-    match query.compile() {
-        Ok(Some(regex)) => search::find_all(doc.rope(), &regex),
-        _ => Vec::new(),
-    }
+    query.compile().ok().flatten()
+}
+
+fn occurrences(doc: &Document, needle: &str, whole_word: bool) -> Vec<Range<usize>> {
+    literal(needle, whole_word).map_or_else(Vec::new, |regex| search::find_all(doc.rope(), &regex))
 }
 
 /// Cmd-D: selects the word at the cursor, then each next occurrence of the newest selection,
@@ -793,19 +864,40 @@ pub fn add_next_occurrence(doc: &mut Document, whole_word: bool) -> NextOccurren
         };
     }
     let newest = *doc.selections().newest();
-    let needle = doc.rope().slice(newest.range()).to_string();
-    let found = occurrences(doc, &needle, whole_word);
-    let taken = |range: &Range<usize>| {
-        doc.selections()
-            .iter()
-            .any(|selection| selection.range() == *range)
+    let rope = doc.rope();
+    let needle = rope.slice(newest.range()).to_string();
+    let Some(regex) = literal(&needle, whole_word) else {
+        return NextOccurrence::None;
     };
-    let next = found
-        .iter()
-        .filter(|range| range.start >= newest.end())
-        .chain(found.iter().filter(|range| range.start < newest.end()))
-        .find(|range| !taken(range))
-        .cloned();
+    // Searched forward from the newest selection, then from the top back to it, stopping at
+    // the first match not yet selected: not every match in the text against every
+    // selection. The selections are sorted, so whether one is taken is a binary search.
+    let selected = doc.selections().as_slice();
+    let taken = |range: &Range<usize>| {
+        selected
+            .binary_search_by_key(&(range.start, range.end), |selection| {
+                (selection.start(), selection.end())
+            })
+            .is_ok()
+    };
+    let haystack = rope.to_string();
+    let from = rope.char_to_byte(newest.end());
+    let first_free = |at: usize, until: usize| {
+        let mut at = at;
+        while let Some(found) = regex.find_at(&haystack, at) {
+            if found.start() >= until {
+                return None;
+            }
+            let range = rope.byte_to_char(found.start())..rope.byte_to_char(found.end());
+            if !taken(&range) {
+                return Some(range);
+            }
+            // The needle is never empty, so each match moves on.
+            at = found.end();
+        }
+        None
+    };
+    let next = first_free(from, haystack.len() + 1).or_else(|| first_free(0, from));
     match next {
         Some(range) => {
             let mut selections = doc.selections().clone();
@@ -826,7 +918,8 @@ pub fn select_all_occurrences(doc: &mut Document) {
     } else {
         (primary.range(), false)
     };
-    if range.is_empty() {
+    // Like Cmd-D, a cursor in blanks or punctuation has no word to look for.
+    if range.is_empty() || (whole_word && !is_word_char(doc.rope().char(range.start))) {
         return;
     }
     let needle = doc.rope().slice(range.clone()).to_string();
@@ -850,39 +943,42 @@ pub fn select_all_occurrences(doc: &mut Document) {
     doc.set_selections(Selections::from_vec(selections, 1));
 }
 
-/// Cmd-Alt-Up / Cmd-Alt-Down: a new cursor on the line above the topmost cursor (or below
-/// the bottom one), at its goal column.
+/// Cmd-Alt-Up / Cmd-Alt-Down: a new cursor on the line above (or below) every cursor, at
+/// its goal column, as VS Code adds them.
 pub fn add_cursor_vertically(doc: &mut Document, up: bool) -> bool {
     let rope = doc.rope().clone();
     let tab = doc.indent().width;
-    let edge = if up {
-        doc.selections().iter().next().copied()
-    } else {
-        doc.selections().iter().last().copied()
-    };
-    let Some(edge) = edge else {
-        return false;
-    };
-    let line = rope.char_to_line(edge.head);
-    let target = if up {
-        line.checked_sub(1)
-    } else {
-        Some(line + 1)
-    };
-    let Some(target) = target.filter(|&target| target < rope.len_lines()) else {
-        return false;
-    };
-    let goal = edge
-        .goal
-        .unwrap_or_else(|| text::column(&rope, edge.head, tab));
-    let head = text::offset_at_column(&rope, target, goal, tab);
     let mut selections = doc.selections().clone();
-    selections.add(Selection {
-        goal: Some(goal),
-        ..Selection::cursor(head)
-    });
-    doc.set_selections(selections);
-    true
+    let mut added = false;
+    // Added from the far end, so the newest, where the view goes, is the outermost one.
+    let mut existing: Vec<Selection> = doc.selections().iter().copied().collect();
+    if up {
+        existing.reverse();
+    }
+    for selection in existing {
+        let line = rope.char_to_line(selection.head);
+        let target = if up {
+            line.checked_sub(1)
+        } else {
+            Some(line + 1)
+        };
+        let Some(target) = target.filter(|&target| target < rope.len_lines()) else {
+            continue;
+        };
+        let goal = selection
+            .goal
+            .unwrap_or_else(|| text::column(&rope, selection.head, tab));
+        let head = text::offset_at_column(&rope, target, goal, tab);
+        selections.add(Selection {
+            goal: Some(goal),
+            ..Selection::cursor(head)
+        });
+        added = true;
+    }
+    if added {
+        doc.set_selections(selections);
+    }
+    added
 }
 
 /// Escape: only the primary selection remains.
@@ -896,8 +992,9 @@ pub fn keep_primary(doc: &mut Document) -> bool {
     true
 }
 
-/// What Cmd-C copies: the selections' text, one per line, or with nothing selected the
-/// cursors' whole lines (`true`), which paste back as lines.
+/// What Cmd-C copies: the selections' text, one per line (a bare cursor's empty, so a
+/// paste can still give each cursor its own), or with nothing selected the cursors' whole
+/// lines (`true`), which paste back as lines.
 pub fn copy(doc: &Document) -> (String, bool) {
     let rope = doc.rope();
     if doc.selections().iter().all(Selection::is_empty) {
@@ -917,7 +1014,6 @@ pub fn copy(doc: &Document) -> (String, bool) {
     let parts: Vec<String> = doc
         .selections()
         .iter()
-        .filter(|selection| !selection.is_empty())
         .map(|selection| rope.slice(selection.range()).to_string())
         .collect();
     (parts.join("\n"), false)
@@ -942,11 +1038,16 @@ pub fn cut(doc: &mut Document) -> (String, bool) {
 pub fn paste(doc: &mut Document, text: &str, whole_lines: bool) -> bool {
     let text = text::normalize(text).0;
     let count = doc.selections().len();
-    let lines: Vec<&str> = text
-        .strip_suffix('\n')
-        .unwrap_or(&text)
-        .split('\n')
-        .collect();
+    // A copy that ended on an empty part (a bare cursor's) ends in a line break that is
+    // one of the parts; otherwise a final line break is just the text's last line ending.
+    let lines: Vec<&str> = if !whole_lines && text.split('\n').count() == count {
+        text.split('\n').collect()
+    } else {
+        text.strip_suffix('\n')
+            .unwrap_or(&text)
+            .split('\n')
+            .collect()
+    };
     if count > 1 && lines.len() == count {
         let mut parts = lines.into_iter();
         return edit_each(doc, EditKind::Other, |_, selection| {
@@ -958,15 +1059,16 @@ pub fn paste(doc: &mut Document, text: &str, whole_lines: bool) -> bool {
     }
     if whole_lines && doc.selections().iter().all(Selection::is_empty) {
         let rope = doc.rope();
-        let changes = doc
+        let mut starts: Vec<usize> = doc
             .selections()
             .iter()
-            .map(|selection| {
-                Change::insert(
-                    rope.line_to_char(rope.char_to_line(selection.head)),
-                    text.clone(),
-                )
-            })
+            .map(|selection| rope.line_to_char(rope.char_to_line(selection.head)))
+            .collect();
+        // Two cursors on one line paste above it once.
+        starts.dedup();
+        let changes = starts
+            .into_iter()
+            .map(|start| Change::insert(start, text.clone()))
             .collect();
         return doc.transact(changes, EditKind::Other, |changes, before| {
             let mut after = before.clone();
@@ -1217,10 +1319,50 @@ mod tests {
     }
 
     #[test]
-    fn tab_should_indent_a_single_line_selection() {
-        let mut doc = doc("[ab]\n");
+    fn tab_should_replace_a_partial_single_line_selection() {
+        let mut partial = doc("a[b]c\n");
+        tab(&mut partial);
+        let mut whole = doc("[ab]\n");
+        tab(&mut whole);
+        assert_eq!(
+            (shown(&partial), shown(&whole)),
+            ("a   |c\n".to_owned(), "[    ab]\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn tab_should_still_indent_a_selection_across_lines() {
+        let mut doc = doc("a[b\nc]d\n");
         tab(&mut doc);
-        assert_eq!(shown(&doc), "[    ab]\n");
+        assert_eq!(shown(&doc), "    a[b\n    c]d\n");
+    }
+
+    #[test]
+    fn a_closer_should_outdent_only_where_the_language_indents_after_its_opener() {
+        let mut plain = doc("\t\t|");
+        type_char(&mut plain, ')');
+        let mut yaml = doc_in(
+            "a:\n  |",
+            language::for_path(std::path::Path::new("a.yaml")),
+        );
+        type_char(&mut yaml, ']');
+        let mut code = rust("f(\n        |");
+        type_char(&mut code, ')');
+        assert_eq!(
+            (shown(&plain), shown(&yaml), shown(&code)),
+            (
+                "\t\t)|".to_owned(),
+                "a:\n  ]|".to_owned(),
+                "f(\n    )|".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn enter_with_two_cursors_on_one_blank_line_should_give_each_its_own_line() {
+        let mut doc = doc("  |  |");
+        newline(&mut doc);
+        assert_eq!(shown(&doc), "\n  |\n    |");
     }
 
     #[test]
@@ -1236,6 +1378,13 @@ mod tests {
                 "    a\n\n      b\n".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn move_lines_should_move_the_blocks_not_at_the_edge() {
+        let mut doc = doc("|a\nb\nc\n|d");
+        let moved = move_lines(&mut doc, true);
+        assert_eq!((moved, shown(&doc)), (true, "|a\nb\n|d\nc".to_owned()));
     }
 
     #[test]
@@ -1312,6 +1461,19 @@ mod tests {
     }
 
     #[test]
+    fn delete_lines_should_keep_each_cursor_column_when_cursors_merge() {
+        let mut doc = doc("a|bc|def\nXXXX\nghijk|lmn\nopqrstuv");
+        delete_lines(&mut doc);
+        let deleted = shown(&doc);
+        doc.undo();
+        doc.redo();
+        assert_eq!(
+            (deleted, shown(&doc)),
+            ("X|XXX\nopqrs|tuv".to_owned(), "X|XXX\nopqrs|tuv".to_owned())
+        );
+    }
+
+    #[test]
     fn delete_lines_should_keep_the_cursor_column() {
         let mut doc = doc("one\ntw|o\nthree");
         delete_lines(&mut doc);
@@ -1336,6 +1498,31 @@ mod tests {
     }
 
     #[test]
+    fn cmd_d_should_skip_taken_matches_and_wrap_around() {
+        let mut doc = doc("ab ab [ab] ab");
+        add_next_occurrence(&mut doc, false);
+        add_next_occurrence(&mut doc, false);
+        let wrapped = shown(&doc);
+        add_next_occurrence(&mut doc, false);
+        let last = add_next_occurrence(&mut doc, false);
+        assert_eq!(
+            (wrapped, shown(&doc), last),
+            (
+                "[ab] ab [ab] [ab]".to_owned(),
+                "[ab] [ab] [ab] [ab]".to_owned(),
+                NextOccurrence::None
+            )
+        );
+    }
+
+    #[test]
+    fn select_all_occurrences_should_do_nothing_in_blanks() {
+        let mut doc = doc("a  |  b    c");
+        select_all_occurrences(&mut doc);
+        assert_eq!(shown(&doc), "a  |  b    c");
+    }
+
+    #[test]
     fn select_all_occurrences_should_keep_the_cursors_one_primary() {
         let mut doc = doc("x y x| x");
         select_all_occurrences(&mut doc);
@@ -1351,6 +1538,44 @@ mod tests {
         add_cursor_vertically(&mut doc, false);
         add_cursor_vertically(&mut doc, false);
         assert_eq!(shown(&doc), "ab|c\nx|\nab|c");
+    }
+
+    #[test]
+    fn add_cursor_above_should_add_one_above_every_cursor() {
+        let mut doc = doc("a\nb|\nc\nd|");
+        add_cursor_vertically(&mut doc, true);
+        assert_eq!(shown(&doc), "a|\nb|\nc|\nd|");
+    }
+
+    #[test]
+    fn insert_line_should_add_one_line_for_two_cursors_on_it() {
+        let mut below = doc("a|b|c");
+        insert_line(&mut below, true);
+        let mut above = doc("a|b|c");
+        insert_line(&mut above, false);
+        assert_eq!(
+            (shown(&below), shown(&above)),
+            ("abc\n|".to_owned(), "|\nabc".to_owned())
+        );
+    }
+
+    #[test]
+    fn whole_line_paste_should_go_above_a_line_once() {
+        let mut doc = doc("a|b|c");
+        paste(&mut doc, "x\n", true);
+        assert_eq!(shown(&doc), "x\na|b|c");
+    }
+
+    #[test]
+    fn copy_should_keep_a_bare_cursors_empty_part_for_paste() {
+        let source = doc("[ab]\n|cd");
+        let (text, whole) = copy(&source);
+        let mut target = doc("|x\n|y");
+        paste(&mut target, &text, whole);
+        assert_eq!(
+            (text.as_str(), shown(&target)),
+            ("ab\n", "ab|x\n|y".to_owned())
+        );
     }
 
     #[test]
