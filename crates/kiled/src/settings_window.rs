@@ -2,11 +2,13 @@
 //! records new keys into `keymap.toml` (DESIGN.md §8, §9). Each change is written, then
 //! applied by the same reload that runs when the editor window regains focus.
 
+use std::collections::HashMap;
+
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Div, ElementId, Entity,
-    FocusHandle, Focusable, Hsla, KeyBinding, Keystroke, MouseButton, MouseDownEvent, SharedString,
-    Stateful, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
-    point, prelude::*, px, size,
+    AnyElement, AnyWindowHandle, App, Bounds, BoxShadow, ClickEvent, Context, Div, ElementId,
+    Entity, FocusHandle, Focusable, Hsla, KeyBinding, Keystroke, MouseButton, MouseDownEvent,
+    Pixels, ScrollHandle, SharedString, Stateful, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
 
 use crate::{
@@ -18,12 +20,18 @@ use crate::{
     update, workspace,
 };
 
-actions!(settings_window, [CloseWindow]);
+actions!(settings_window, [CloseWindow, FocusNext, FocusPrevious]);
 
 const TITLEBAR: f32 = 40.;
 
 pub fn bindings() -> Vec<KeyBinding> {
-    vec![KeyBinding::new("cmd-w", CloseWindow, Some("Settings"))]
+    let cx = Some("Settings");
+    vec![
+        KeyBinding::new("cmd-w", CloseWindow, cx),
+        // Space and Enter press the focused control: GPUI clicks a focused element on them.
+        KeyBinding::new("tab", FocusNext, cx),
+        KeyBinding::new("shift-tab", FocusPrevious, cx),
+    ]
 }
 
 /// Opens the window, or brings the open one forward.
@@ -77,6 +85,12 @@ pub struct SettingsWindow {
     recorder: Option<Subscription>,
     /// Last problem reading or writing a file.
     error: Option<SharedString>,
+    /// Each control's focus, by element id: Tab and ⇧Tab walk them in the order drawn.
+    controls: HashMap<SharedString, FocusHandle>,
+    /// The scrolling body, so the control Tab lands on is scrolled into view.
+    scroll: ScrollHandle,
+    /// Focus just moved by Tab: the next frame scrolls the focused control into view.
+    reveal_focus: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -92,8 +106,11 @@ impl SettingsWindow {
             Ok(file) => (file, None),
             Err(err) => (cx.global::<Settings>().clone(), Some(err.into())),
         };
-        let font_family =
-            cx.new(|cx| TextField::new(&file.font_family, window, cx).committing_on_blur());
+        let font_family = cx.new(|cx| {
+            TextField::new(&file.font_family, window, cx)
+                .committing_on_blur()
+                .in_tab_order()
+        });
         let subscriptions = vec![
             cx.subscribe_in(&font_family, window, Self::font_family_edited),
             // Keys pressed in another window are that window's: recording stops when
@@ -115,6 +132,9 @@ impl SettingsWindow {
             recording: None,
             recorder: None,
             error,
+            controls: HashMap::new(),
+            scroll: ScrollHandle::new(),
+            reveal_focus: false,
             _subscriptions: subscriptions,
         }
     }
@@ -293,29 +313,85 @@ impl SettingsWindow {
 
     /// Opens a config file in an editor tab of the main window, creating it if needed.
     fn edit_file(&mut self, name: &str, cx: &mut Context<Self>) {
-        let path = if name == "keymap.toml" {
-            config::keymap_file()
-        } else {
-            crate::settings::config_dir()
-                .ok_or_else(|| {
-                    "Can't determine the config folder because HOME is not set.".to_owned()
-                })
-                .and_then(|dir| {
-                    let path = dir.join(name);
-                    if !path.exists() {
-                        std::fs::create_dir_all(&dir)
-                            .and_then(|()| std::fs::write(&path, ""))
-                            .map_err(|err| format!("Can't create {name}: {err}"))?;
-                    }
-                    Ok(path)
-                })
-        };
+        let path = config::file_creating(name);
         match path {
             Ok(path) => workspace::open_in_window(vec![path], cx),
             Err(err) => self.error = Some(err.into()),
         }
         cx.notify();
     }
+
+    /// Tab (`forward`) or ⇧Tab: focus the next or previous control, wrapping around.
+    fn move_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if forward {
+            window.focus_next();
+        } else {
+            window.focus_prev();
+        }
+        self.reveal_focus = true;
+        cx.notify();
+    }
+
+    /// Makes `element` a control: a Tab stop that Space and Enter press (as GPUI clicks a
+    /// focused element on them), ringed while it has focus. A mouse click leaves focus on
+    /// the window, so the ring shows only for the keyboard.
+    fn control(
+        &mut self,
+        element: Stateful<Div>,
+        id: impl Into<SharedString>,
+        c: Colors,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let focus = self
+            .controls
+            .entry(id.into())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let focused = focus.is_focused(window);
+        let scroll = self.scroll.clone();
+        element
+            .track_focus(&focus)
+            .when(focused, |element| element.shadow(focus_ring(c)))
+            .when(focused && self.reveal_focus, |element| {
+                // Measures the control where it is drawn, then scrolls the body to it.
+                element.child(
+                    canvas(
+                        move |bounds, window, _| scroll_into_view(&scroll, bounds, window),
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
+    }
+}
+
+/// The focus ring: the accent, just outside the control.
+fn focus_ring(c: Colors) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: c.accent.opacity(0.8),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+    }]
+}
+
+/// Scrolls `scroll`'s view the least that shows all of `bounds`, with a margin.
+fn scroll_into_view(scroll: &ScrollHandle, bounds: Bounds<Pixels>, window: &mut Window) {
+    let view = scroll.bounds();
+    let margin = px(12.);
+    let mut offset = scroll.offset();
+    if bounds.top() < view.top() + margin {
+        offset.y += view.top() + margin - bounds.top();
+    } else if bounds.bottom() > view.bottom() - margin {
+        offset.y -= bounds.bottom() - (view.bottom() - margin);
+    } else {
+        return;
+    }
+    offset.y = offset.y.min(px(0.)).max(-scroll.max_offset().height);
+    scroll.set_offset(offset);
+    window.refresh();
 }
 
 /// A printable key without ⌘, ⌃, ⌥ or fn: `a`, `shift-/`, `space`. F-keys and keys
@@ -354,6 +430,8 @@ fn swatch(name: ThemeName, chosen: bool, c: Colors) -> Stateful<Div> {
         .flex_col()
         .items_center()
         .gap_1()
+        .p(px(2.))
+        .rounded_md()
         .cursor_pointer()
         .child(
             div()
@@ -485,37 +563,41 @@ pub fn button(
 }
 
 fn stepper(
+    this: &mut SettingsWindow,
     id: &'static str,
     value: String,
     c: Colors,
+    window: &Window,
     cx: &mut Context<SettingsWindow>,
     step: fn(&mut SettingsWindow, bool, &mut Context<SettingsWindow>),
 ) -> Div {
+    let [less, more] = [false, true].map(|up| {
+        let name = format!("{id}-{}", if up { "more" } else { "less" });
+        let label = if up { "+" } else { "−" };
+        let button = button(ElementId::Name(name.clone().into()), label, c)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| step(this, up, cx)));
+        this.control(button, name, c, window, cx)
+    });
     div()
         .flex()
         .items_center()
         .gap_1()
-        .child(
-            button(ElementId::Name(format!("{id}-less").into()), "−", c)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| step(this, false, cx))),
-        )
+        .child(less)
         .child(div().w(px(44.)).flex().justify_center().child(value))
-        .child(
-            button(ElementId::Name(format!("{id}-more").into()), "+", c)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| step(this, true, cx))),
-        )
+        .child(more)
 }
 
 /// A command and its keys. The key box is a button: press it, then press the keys.
 fn key_row(
+    this: &mut SettingsWindow,
     command: Command,
-    keys: &[&str],
-    recording: Option<Command>,
     c: Colors,
+    window: &Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let name = command.key();
-    let listening = recording == Some(command);
+    let listening = this.recording == Some(command);
+    let keys = keymap::keys_for(&this.keys, command);
     let defaults: Vec<String> = command
         .default_keys()
         .iter()
@@ -544,9 +626,11 @@ fn key_row(
             (shown, false) => shown.join(", "),
         })
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.record(command, cx)));
+    let keys_box = this.control(keys_box, format!("keys-{name}"), c, window, cx);
     let reset = button(ElementId::Name(format!("reset-{name}").into()), "Reset", c)
         .text_size(px(11.))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(command, cx)));
+    let reset = this.control(reset, format!("reset-{name}"), c, window, cx);
     div()
         .h(px(32.))
         .flex()
@@ -593,15 +677,41 @@ fn toggle(id: &'static str, on: bool, c: Colors) -> Stateful<Div> {
 }
 
 impl SettingsWindow {
-    fn appearance_rows(&self, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn appearance_rows(
+        &mut self,
+        c: Colors,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let chosen = self.file.theme;
-        let swatches = ThemeName::ALL.map(|name| {
-            swatch(name, name == chosen, c).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| this.write("theme", &name.key().into(), cx),
-            ))
-        });
+        let swatches: Vec<_> = ThemeName::ALL
+            .into_iter()
+            .map(|name| {
+                let swatch = swatch(name, name == chosen, c).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.write("theme", &name.key().into(), cx),
+                ));
+                self.control(swatch, name.key(), c, window, cx)
+            })
+            .collect();
         let custom = self.file.sidebar_opacity.is_some();
         let percent = (sidebar_opacity(&self.file) * 100.).round();
+        let reset = custom.then(|| {
+            let reset = button("sidebar-opacity-reset", "Reset", c)
+                .text_size(px(11.))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.unset("sidebar_opacity", cx);
+                }));
+            self.control(reset, "sidebar-opacity-reset", c, window, cx)
+        });
+        let stepper = stepper(
+            self,
+            "sidebar-opacity",
+            format!("{percent}%"),
+            c,
+            window,
+            cx,
+            Self::step_sidebar_opacity,
+        );
         vec![
             div()
                 .py_3()
@@ -617,28 +727,23 @@ impl SettingsWindow {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .when(custom, |row| {
-                        row.child(
-                            button("sidebar-opacity-reset", "Reset", c)
-                                .text_size(px(11.))
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.unset("sidebar_opacity", cx);
-                                })),
-                        )
-                    })
-                    .child(stepper(
-                        "sidebar-opacity",
-                        format!("{percent}%"),
-                        c,
-                        cx,
-                        Self::step_sidebar_opacity,
-                    )),
+                    .children(reset)
+                    .child(stepper),
             ),
         ]
     }
 
-    fn font_rows(&self, c: Colors, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn font_rows(&mut self, c: Colors, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let focused = self.font_family.focus_handle(cx).is_focused(window);
+        let font_size = stepper(
+            self,
+            "font-size",
+            f32::from(self.file.font_size).to_string(),
+            c,
+            window,
+            cx,
+            |this, up, cx| this.step_font_size(if up { 1. } else { -1. }, cx),
+        );
         vec![
             row(
                 "Font family",
@@ -660,129 +765,151 @@ impl SettingsWindow {
                 "Font size",
                 Some("⌘= and ⌘- zoom without saving"),
                 c,
-                stepper(
-                    "font-size",
-                    f32::from(self.file.font_size).to_string(),
-                    c,
-                    cx,
-                    |this, up, cx| this.step_font_size(if up { 1. } else { -1. }, cx),
-                ),
+                font_size,
             ),
         ]
     }
 
-    fn editor_rows(&self, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// A switch for the boolean setting `key`.
+    fn toggle_control(
+        &mut self,
+        key: &'static str,
+        id: &'static str,
+        on: bool,
+        c: Colors,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let toggle = toggle(id, on, c).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.write(key, &(!on).into(), cx);
+        }));
+        self.control(toggle, id, c, window, cx)
+    }
+
+    fn editor_rows(
+        &mut self,
+        c: Colors,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let tab_size = stepper(
+            self,
+            "tab-size",
+            self.file.tab_size.to_string(),
+            c,
+            window,
+            cx,
+            |this, up, cx| this.step_tab_size(if up { 1 } else { -1 }, cx),
+        );
+        let insert_spaces = self.file.insert_spaces;
+        let cursor_blink = self.file.cursor_blink;
         vec![
             row(
                 "Tab size",
                 Some("Used when file indentation isn't detected"),
                 c,
-                stepper(
-                    "tab-size",
-                    self.file.tab_size.to_string(),
-                    c,
-                    cx,
-                    |this, up, cx| this.step_tab_size(if up { 1 } else { -1 }, cx),
-                ),
+                tab_size,
             ),
             row(
                 "Indent with spaces",
                 Some("Off indents with tabs"),
                 c,
-                toggle("insert-spaces", self.file.insert_spaces, c).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        let on = !this.file.insert_spaces;
-                        this.write("insert_spaces", &on.into(), cx);
-                    },
-                )),
+                self.toggle_control(
+                    "insert_spaces",
+                    "insert-spaces",
+                    insert_spaces,
+                    c,
+                    window,
+                    cx,
+                ),
             ),
             row(
                 "Cursor blink",
                 None,
                 c,
-                toggle("cursor-blink", self.file.cursor_blink, c).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        let on = !this.file.cursor_blink;
-                        this.write("cursor_blink", &on.into(), cx);
-                    },
-                )),
+                self.toggle_control("cursor_blink", "cursor-blink", cursor_blink, c, window, cx),
             ),
         ]
     }
 
-    fn update_rows(&self, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn update_rows(
+        &mut self,
+        c: Colors,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let auto_update = self.file.auto_update;
+        // Called, not dispatched, so it doesn't depend on which window is active.
+        let check = button("check-for-updates", "Check Now", c).on_click(|_, _, cx| {
+            update::check_now(cx);
+        });
         vec![
             row(
                 "Update automatically",
                 Some("Downloads in the background, installs when Kiled quits"),
                 c,
-                toggle("auto-update", self.file.auto_update, c).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        let on = !this.file.auto_update;
-                        this.write("auto_update", &on.into(), cx);
-                    },
-                )),
+                self.toggle_control("auto_update", "auto-update", auto_update, c, window, cx),
             ),
             row(
                 concat!("Kiled ", env!("CARGO_PKG_VERSION")),
                 None,
                 c,
-                // Called, not dispatched, so it doesn't depend on which window is active.
-                button("check-for-updates", "Check Now", c).on_click(|_, _, cx| {
-                    update::check_now(cx);
-                }),
+                self.control(check, "check-for-updates", c, window, cx),
             ),
         ]
     }
 
     /// Every command with the keys it runs on, by group: click a shortcut and press the new
     /// one.
-    fn keyboard_sections(&self, c: Colors, cx: &mut Context<Self>) -> Vec<Div> {
+    fn keyboard_sections(
+        &mut self,
+        c: Colors,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
         Group::ALL
             .iter()
             .map(|group| {
                 let rows = Command::all()
                     .filter(|command| command.group() == *group)
-                    .map(|command| {
-                        let keys = keymap::keys_for(&self.keys, command);
-                        key_row(command, &keys, self.recording, c, cx)
-                    })
+                    .map(|command| key_row(self, command, c, window, cx))
                     .collect();
                 section(group.title(), c, rows)
             })
             .collect()
     }
 
-    fn file_rows(c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn file_rows(&mut self, c: Colors, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let edit_config = button("edit-config", "Edit", c)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.edit_file("config.toml", cx)));
+        let edit_keymap = button("edit-keymap", "Edit", c)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.edit_file("keymap.toml", cx)));
+        let open_folder = button("open-folder", "Show in Finder", c).on_click(cx.listener(
+            |this, _: &ClickEvent, _, cx| {
+                if let Err(err) = config::reveal_folder(cx) {
+                    this.error = Some(err.into());
+                    cx.notify();
+                }
+            },
+        ));
         vec![
             row(
                 "config.toml",
                 Some("Settings and [servers] overrides"),
                 c,
-                button("edit-config", "Edit", c).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.edit_file("config.toml", cx)),
-                ),
+                self.control(edit_config, "edit-config", c, window, cx),
             ),
             row(
                 "keymap.toml",
                 Some("Key bindings, including two-stroke shortcuts"),
                 c,
-                button("edit-keymap", "Edit", c).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.edit_file("keymap.toml", cx)),
-                ),
+                self.control(edit_keymap, "edit-keymap", c, window, cx),
             ),
             row(
                 "Config folder",
                 Some("~/.config/kiled"),
                 c,
-                button("open-folder", "Show in Finder", c).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        if let Err(err) = config::reveal_folder(cx) {
-                            this.error = Some(err.into());
-                            cx.notify();
-                        }
-                    },
-                )),
+                self.control(open_folder, "open-folder", c, window, cx),
             ),
         ]
     }
@@ -791,16 +918,24 @@ impl SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::of(cx.global::<Theme>());
-        let appearance = self.appearance_rows(c, cx);
+        let appearance = self.appearance_rows(c, window, cx);
         let font = self.font_rows(c, window, cx);
-        let editor = self.editor_rows(c, cx);
-        let updates = self.update_rows(c, cx);
-        let keyboard = self.keyboard_sections(c, cx);
-        let files = Self::file_rows(c, cx);
+        let editor = self.editor_rows(c, window, cx);
+        let updates = self.update_rows(c, window, cx);
+        let keyboard = self.keyboard_sections(c, window, cx);
+        let files = self.file_rows(c, window, cx);
+        // This frame scrolls the newly focused control into view; later ones leave it be.
+        self.reveal_focus = false;
         div()
             .key_context("Settings")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                this.move_focus(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                this.move_focus(false, window, cx);
+            }))
             // A click on empty space ends a field edit (blur confirms it).
             .on_mouse_down(
                 MouseButton::Left,
@@ -827,6 +962,7 @@ impl Render for SettingsWindow {
             .child(
                 div()
                     .id("settings-body")
+                    .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0()
                     .px_5()
@@ -870,6 +1006,7 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(Theme::default());
             cx.set_global(Settings::default());
+            cx.bind_keys(bindings());
             crate::register_app_actions(cx);
             cx.dispatch_action(&crate::OpenSettings);
         });
@@ -1042,6 +1179,75 @@ mod tests {
                     this.error.clone(),
                     Some("⌘S is already assigned to Save. Choose another shortcut.".into())
                 );
+            })
+            .unwrap();
+    }
+
+    /// Presses Tab until `id`'s control has focus; false if it never does.
+    fn tab_to(settings: WindowHandle<SettingsWindow>, id: &str, cx: &mut TestAppContext) -> bool {
+        for _ in 0..400 {
+            cx.simulate_keystrokes(settings.into(), "tab");
+            let there = settings
+                .update(cx, |this, window, _| {
+                    this.controls
+                        .get(id)
+                        .is_some_and(|focus| focus.is_focused(window))
+                })
+                .unwrap();
+            if there {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[gpui::test]
+    fn tab_and_shift_tab_should_move_through_the_controls(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        let field_focused = |settings: WindowHandle<SettingsWindow>, cx: &mut TestAppContext| {
+            settings
+                .update(cx, |this, window, cx| {
+                    this.font_family.focus_handle(cx).is_focused(window)
+                })
+                .unwrap()
+        };
+        let mut presses = 0;
+        while !field_focused(settings, cx) && presses < 50 {
+            cx.simulate_keystrokes(settings.into(), "tab");
+            presses += 1;
+        }
+        assert!(
+            field_focused(settings, cx),
+            "Tab never reached the font field"
+        );
+        // Past the field, and back.
+        cx.simulate_keystrokes(settings.into(), "tab");
+        assert!(!field_focused(settings, cx));
+        cx.simulate_keystrokes(settings.into(), "shift-tab");
+        assert!(field_focused(settings, cx));
+    }
+
+    #[gpui::test]
+    fn enter_on_a_focused_shortcut_should_record_and_scroll_it_into_view(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        let Some(command) = Command::all().last() else {
+            return;
+        };
+        let id = format!("keys-{}", command.key());
+        assert!(tab_to(settings, &id, cx), "Tab never reached {id}");
+        let scrolled = settings
+            .update(cx, |this, _, _| this.scroll.offset().y)
+            .unwrap();
+        assert!(scrolled < px(0.), "the last shortcut is below the fold");
+        // GPUI clicks a focused element when Enter is released.
+        let mut visual = VisualTestContext::from_window(settings.into(), cx);
+        visual.simulate_event(gpui::KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        settings
+            .update(cx, |this, _, cx| {
+                assert_eq!(this.recording, Some(command));
+                this.stop_recording(cx);
             })
             .unwrap();
     }

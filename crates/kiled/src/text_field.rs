@@ -1,6 +1,9 @@
 //! A one-line text field with IME, for the Quick Open box, the find bar and Settings.
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
@@ -11,7 +14,7 @@ use gpui::{
 };
 use kiled_core::text::is_word_char;
 
-use crate::theme::Theme;
+use crate::{editor as e, theme::Theme};
 
 actions!(
     text_field,
@@ -24,6 +27,8 @@ actions!(
         Right,
         WordLeft,
         WordRight,
+        SelectWordLeft,
+        SelectWordRight,
         SelectLeft,
         SelectRight,
         Home,
@@ -52,6 +57,8 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("right", Right, cx),
         KeyBinding::new("alt-left", WordLeft, cx),
         KeyBinding::new("alt-right", WordRight, cx),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, cx),
+        KeyBinding::new("alt-shift-right", SelectWordRight, cx),
         KeyBinding::new("shift-left", SelectLeft, cx),
         KeyBinding::new("shift-right", SelectRight, cx),
         KeyBinding::new("home", Home, cx),
@@ -68,6 +75,9 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-c", Copy, cx),
         KeyBinding::new("cmd-x", Cut, cx),
         KeyBinding::new("cmd-v", Paste, cx),
+        // The Edit menu's own actions, so its Undo and Redo reach the field too.
+        KeyBinding::new("cmd-z", e::Undo, cx),
+        KeyBinding::new("cmd-shift-z", e::Redo, cx),
         KeyBinding::new("enter", Confirm, cx),
         KeyBinding::new("escape", Cancel, cx),
     ]
@@ -144,6 +154,26 @@ impl Buffer {
             .find(|ch: char| !is_word_char(ch))
             .unwrap_or(rest.len());
         offset + skipped + word
+    }
+
+    /// The word around `offset`, as a double-click selects it: a run of word chars, else
+    /// the one char there.
+    fn word_at(&self, offset: usize) -> Range<usize> {
+        let start = self.text[..offset]
+            .char_indices()
+            .rev()
+            .take_while(|(_, ch)| is_word_char(*ch))
+            .last()
+            .map_or(offset, |(index, _)| index);
+        let end = offset
+            + self.text[offset..]
+                .find(|ch: char| !is_word_char(ch))
+                .unwrap_or(self.text.len() - offset);
+        if start == end {
+            offset..self.next(offset)
+        } else {
+            start..end
+        }
     }
 
     fn move_to(&mut self, offset: usize, extend: bool) {
@@ -237,6 +267,133 @@ impl Buffer {
     }
 }
 
+/// Typing (or deleting) this soon after the last, without moving the caret, undoes as one,
+/// as in the editor.
+const COALESCE_WITHIN: Duration = Duration::from_millis(1500);
+
+/// Undo keeps at most this many steps, dropping the oldest.
+const UNDO_ENTRIES: usize = 1000;
+
+/// What an edit was, for grouping undo steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    Typing,
+    Deleting,
+    /// Pastes, cuts, word deletions: each its own step.
+    Other,
+}
+
+/// The text and selection an undo step goes back to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot {
+    text: String,
+    anchor: usize,
+    head: usize,
+}
+
+impl Snapshot {
+    fn of(buffer: &Buffer) -> Self {
+        Self {
+            text: buffer.text.clone(),
+            anchor: buffer.anchor,
+            head: buffer.head,
+        }
+    }
+
+    fn restore(self, buffer: &mut Buffer) {
+        *buffer = Buffer {
+            text: self.text,
+            anchor: self.anchor,
+            head: self.head,
+            marked: None,
+        };
+    }
+}
+
+#[derive(Debug)]
+struct UndoEntry {
+    before: Snapshot,
+    /// Selection right after the step, so the next edit can tell it continues the run.
+    after: (usize, usize),
+    kind: EditKind,
+    at: Instant,
+}
+
+/// The field's undo and redo, whole-text snapshots: a field holds one short line.
+#[derive(Debug, Default)]
+struct History {
+    undo: Vec<UndoEntry>,
+    redo: Vec<Snapshot>,
+}
+
+impl History {
+    /// Records an edit from `before` to `buffer`. Like the editor, a run of typing or of
+    /// deleting is one step, broken by a caret move, a pause, or typing a word's first
+    /// char after whitespace.
+    fn record(&mut self, before: Snapshot, buffer: &Buffer, kind: EditKind, now: Instant) {
+        self.redo.clear();
+        let after = (buffer.anchor, buffer.head);
+        // Typing goes in where the selection was.
+        let start = before.anchor.min(before.head);
+        let starts_word = kind == EditKind::Typing
+            && buffer
+                .text
+                .get(start..)
+                .and_then(|typed| typed.chars().next())
+                .is_some_and(|ch| !ch.is_whitespace())
+            && before
+                .text
+                .get(..start)
+                .and_then(|typed| typed.chars().next_back())
+                .is_some_and(char::is_whitespace);
+        if let Some(last) = self.undo.last_mut()
+            && kind != EditKind::Other
+            && last.kind == kind
+            && last.after == (before.anchor, before.head)
+            && !starts_word
+            && now.duration_since(last.at) < COALESCE_WITHIN
+        {
+            last.after = after;
+            last.at = now;
+            return;
+        }
+        self.undo.push(UndoEntry {
+            before,
+            after,
+            kind,
+            at: now,
+        });
+        if self.undo.len() > UNDO_ENTRIES {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Steps `buffer` back one step; false if there was none.
+    fn undo(&mut self, buffer: &mut Buffer) -> bool {
+        let Some(entry) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(Snapshot::of(buffer));
+        entry.before.restore(buffer);
+        true
+    }
+
+    /// Steps `buffer` forward again; false if there was nothing undone.
+    fn redo(&mut self, buffer: &mut Buffer) -> bool {
+        let Some(snapshot) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(UndoEntry {
+            before: Snapshot::of(buffer),
+            after: (snapshot.anchor, snapshot.head),
+            kind: EditKind::Other,
+            at: Instant::now(),
+        });
+        snapshot.restore(buffer);
+        true
+    }
+}
+
 /// Pasted text as one line: each line break, `\r\n` included, becomes one space.
 fn one_line(text: &str) -> String {
     text.replace("\r\n", "\n").replace(['\r', '\n'], " ")
@@ -271,6 +428,10 @@ pub struct TextField {
     commit_on_blur: bool,
     placeholder: SharedString,
     layout: Option<Layout>,
+    history: History,
+    /// The text and selection before the IME's preedit began: what undoing its commit
+    /// goes back to.
+    preedit_base: Option<Snapshot>,
     _blur: Subscription,
 }
 
@@ -294,6 +455,8 @@ impl TextField {
             commit_on_blur: false,
             placeholder: SharedString::default(),
             layout: None,
+            history: History::default(),
+            preedit_base: None,
             _blur: blur,
         }
     }
@@ -302,6 +465,13 @@ impl TextField {
     #[must_use]
     pub fn committing_on_blur(mut self) -> Self {
         self.commit_on_blur = true;
+        self
+    }
+
+    /// Makes the field a Tab stop, for windows that move focus with Tab, as Settings does.
+    #[must_use]
+    pub fn in_tab_order(mut self) -> Self {
+        self.focus_handle = self.focus_handle.tab_stop(true);
         self
     }
 
@@ -316,16 +486,18 @@ impl TextField {
         &self.buffer.text
     }
 
-    /// Replaces the text, all selected, without emitting.
+    /// Replaces the text, all selected, without emitting. Undo starts over from it.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.buffer = Buffer::new(text);
+        self.history = History::default();
+        self.preedit_base = None;
         text.clone_into(&mut self.confirmed);
         cx.notify();
     }
 
     /// Replaces the text with the caret at its end, as if typed: emits `Changed`.
     pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.edit(cx, |buffer| {
+        self.edit(EditKind::Other, cx, |buffer| {
             *buffer = Buffer::new(text);
             buffer.move_to(text.len(), false);
         });
@@ -337,16 +509,43 @@ impl TextField {
         cx.notify();
     }
 
-    fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
+    /// Applies `f`, an edit that leaves no preedit, records it for undo and reports it.
+    fn edit(&mut self, kind: EditKind, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
         let before = self.buffer.text.clone();
         let preedit = self.buffer.marked.is_some();
+        // A committed preedit undoes back to before it began, not to its last letter.
+        let base = self
+            .preedit_base
+            .take()
+            .unwrap_or_else(|| Snapshot::of(&self.buffer));
         f(&mut self.buffer);
+        if base.text != self.buffer.text {
+            self.history
+                .record(base, &self.buffer, kind, Instant::now());
+        }
         // A preedit changes the text without `Changed` (it isn't typed yet), so committing
         // one reports the text even when the commit matches the preedit letter for letter.
         if self.buffer.text != before || (preedit && self.buffer.marked.is_none()) {
             cx.emit(FieldEvent::Changed(self.buffer.text.clone().into()));
         }
         cx.notify();
+    }
+
+    /// Undo (`undo`) or redo, reported as an edit. Waits while the IME composes: the
+    /// preedit is the IME's until it commits.
+    fn step_history(&mut self, undo: bool, cx: &mut Context<Self>) {
+        if self.buffer.marked.is_some() {
+            return;
+        }
+        let stepped = if undo {
+            self.history.undo(&mut self.buffer)
+        } else {
+            self.history.redo(&mut self.buffer)
+        };
+        if stepped {
+            cx.emit(FieldEvent::Changed(self.buffer.text.clone().into()));
+            cx.notify();
+        }
     }
 
     fn caret(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
@@ -356,7 +555,7 @@ impl TextField {
 
     fn blurred(&mut self, cx: &mut Context<Self>) {
         // Leaving keeps the preedit as typed text.
-        self.edit(cx, |buffer| buffer.marked = None);
+        self.edit(EditKind::Typing, cx, |buffer| buffer.marked = None);
         if self.commit_on_blur && self.buffer.text != self.confirmed {
             self.confirm(&Confirm, cx);
         } else {
@@ -389,13 +588,13 @@ impl TextField {
 
     fn cut(&mut self, _: &Cut, cx: &mut Context<Self>) {
         self.copy(&Copy, cx);
-        self.edit(cx, |buffer| buffer.replace(None, ""));
+        self.edit(EditKind::Other, cx, |buffer| buffer.replace(None, ""));
     }
 
     fn paste(&mut self, _: &Paste, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let line = one_line(&text);
-            self.edit(cx, |buffer| buffer.replace(None, &line));
+            self.edit(EditKind::Other, cx, |buffer| buffer.replace(None, &line));
         }
     }
 
@@ -403,12 +602,32 @@ impl TextField {
         // Keep the click from reaching what is beneath.
         cx.stop_propagation();
         window.focus(&self.focus_handle);
+        // A click ends a composition, keeping its preedit as typed text, as in the editor.
+        if self.buffer.marked.is_some() {
+            self.edit(EditKind::Typing, cx, |buffer| buffer.marked = None);
+        }
         if let Some(layout) = &self.layout {
             let x = event.position.x - layout.bounds.left() + layout.scroll;
             let offset = layout.line.closest_index_for_x(x);
-            let extend = event.modifiers.shift;
-            self.caret(cx, |buffer| buffer.move_to(offset, extend));
+            self.clicked(offset, event.click_count, event.modifiers.shift, cx);
         }
+    }
+
+    /// A click at `offset`: places the caret (extends with ⇧), selects the word on a
+    /// double-click and everything on a triple-click.
+    fn clicked(&mut self, offset: usize, click_count: usize, extend: bool, cx: &mut Context<Self>) {
+        self.caret(cx, |buffer| match click_count {
+            2 => {
+                let word = buffer.word_at(offset);
+                buffer.move_to(word.start, false);
+                buffer.move_to(word.end, true);
+            }
+            3.. => {
+                buffer.move_to(0, false);
+                buffer.move_to(buffer.text.len(), true);
+            }
+            _ => buffer.move_to(offset, extend),
+        });
     }
 }
 
@@ -420,13 +639,19 @@ impl Render for TextField {
             .w_full()
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
-            .on_action(cx.listener(|this, _: &Backspace, _, cx| this.edit(cx, Buffer::backspace)))
-            .on_action(cx.listener(|this, _: &Delete, _, cx| this.edit(cx, Buffer::delete)))
+            .on_action(cx.listener(|this, _: &Backspace, _, cx| {
+                this.edit(EditKind::Deleting, cx, Buffer::backspace);
+            }))
+            .on_action(cx.listener(|this, _: &Delete, _, cx| {
+                this.edit(EditKind::Deleting, cx, Buffer::delete);
+            }))
             .on_action(cx.listener(|this, _: &DeleteWordLeft, _, cx| {
-                this.edit(cx, |b| b.delete_back_to(b.word_left(b.head)));
+                this.edit(EditKind::Other, cx, |b| {
+                    b.delete_back_to(b.word_left(b.head));
+                });
             }))
             .on_action(cx.listener(|this, _: &DeleteToStart, _, cx| {
-                this.edit(cx, |b| b.delete_back_to(0));
+                this.edit(EditKind::Other, cx, |b| b.delete_back_to(0));
             }))
             .on_action(cx.listener(|this, _: &Left, _, cx| this.caret(cx, Buffer::left)))
             .on_action(cx.listener(|this, _: &Right, _, cx| this.caret(cx, Buffer::right)))
@@ -435,6 +660,12 @@ impl Render for TextField {
             }))
             .on_action(cx.listener(|this, _: &WordRight, _, cx| {
                 this.caret(cx, |b| b.move_to(b.word_right(b.head), false));
+            }))
+            .on_action(cx.listener(|this, _: &SelectWordLeft, _, cx| {
+                this.caret(cx, |b| b.move_to(b.word_left(b.head), true));
+            }))
+            .on_action(cx.listener(|this, _: &SelectWordRight, _, cx| {
+                this.caret(cx, |b| b.move_to(b.word_right(b.head), true));
             }))
             .on_action(cx.listener(|this, _: &SelectLeft, _, cx| {
                 this.caret(cx, |b| b.move_to(b.prev(b.head), true));
@@ -456,6 +687,15 @@ impl Render for TextField {
             .on_action(cx.listener(|this, action, _, cx| this.copy(action, cx)))
             .on_action(cx.listener(|this, action, _, cx| this.cut(action, cx)))
             .on_action(cx.listener(|this, action, _, cx| this.paste(action, cx)))
+            // The Edit menu sends the editor's actions; while a field has focus they are
+            // the field's, so the menu works in the find bar, Quick Open, rename and
+            // Settings.
+            .on_action(cx.listener(|this, _: &e::Undo, _, cx| this.step_history(true, cx)))
+            .on_action(cx.listener(|this, _: &e::Redo, _, cx| this.step_history(false, cx)))
+            .on_action(cx.listener(|this, _: &e::Cut, _, cx| this.cut(&Cut, cx)))
+            .on_action(cx.listener(|this, _: &e::Copy, _, cx| this.copy(&Copy, cx)))
+            .on_action(cx.listener(|this, _: &e::Paste, _, cx| this.paste(&Paste, cx)))
+            .on_action(cx.listener(|this, _: &e::SelectAll, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, action, _, cx| this.confirm(action, cx)))
             .on_action(cx.listener(|this, action, _, cx| this.cancel(action, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
@@ -497,7 +737,7 @@ impl EntityInputHandler for TextField {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         // The IME keeps the preedit as it stands: a commit like any other.
-        self.edit(cx, |buffer| buffer.marked = None);
+        self.edit(EditKind::Typing, cx, |buffer| buffer.marked = None);
     }
 
     fn replace_text_in_range(
@@ -508,7 +748,7 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let range = range.map(|range| self.buffer.range_from_utf16(&range));
-        self.edit(cx, |buffer| buffer.replace(range, text));
+        self.edit(EditKind::Typing, cx, |buffer| buffer.replace(range, text));
     }
 
     fn replace_and_mark_text_in_range(
@@ -521,7 +761,14 @@ impl EntityInputHandler for TextField {
     ) {
         let range = range.map(|range| self.buffer.range_from_utf16(&range));
         let selected = selected.map(|sel| byte_offset(text, sel.start)..byte_offset(text, sel.end));
+        if self.buffer.marked.is_none() {
+            self.preedit_base = Some(Snapshot::of(&self.buffer));
+        }
         self.caret(cx, |buffer| buffer.mark(range, text, selected));
+        // An emptied preedit is a composition given up: nothing to undo.
+        if self.buffer.marked.is_none() {
+            self.preedit_base = None;
+        }
     }
 
     fn bounds_for_range(
@@ -844,5 +1091,144 @@ mod tests {
                 FieldEvent::Changed("abc".into())
             ]
         );
+    }
+    #[test]
+    fn typing_should_undo_a_word_at_a_time() {
+        let mut buffer = Buffer::new("");
+        let mut history = History::default();
+        let now = Instant::now();
+        for ch in ["a", "b", " ", "c", "d"] {
+            let before = Snapshot::of(&buffer);
+            buffer.replace(None, ch);
+            history.record(before, &buffer, EditKind::Typing, now);
+        }
+        assert!(history.undo(&mut buffer));
+        assert_eq!(buffer.text, "ab ");
+        assert!(history.undo(&mut buffer));
+        assert_eq!(buffer.text, "");
+        assert!(!history.undo(&mut buffer));
+        assert!(history.redo(&mut buffer));
+        assert_eq!((buffer.text.as_str(), buffer.head), ("ab ", 3));
+    }
+
+    #[test]
+    fn a_caret_move_should_end_a_typing_run() {
+        let mut buffer = Buffer::new("");
+        let mut history = History::default();
+        let now = Instant::now();
+        let before = Snapshot::of(&buffer);
+        buffer.replace(None, "ab");
+        history.record(before, &buffer, EditKind::Typing, now);
+        buffer.move_to(0, false);
+        let before = Snapshot::of(&buffer);
+        buffer.replace(None, "x");
+        history.record(before, &buffer, EditKind::Typing, now);
+        assert!(history.undo(&mut buffer));
+        assert_eq!(buffer.text, "ab");
+    }
+
+    #[test]
+    fn word_at_should_find_the_word_or_the_char() {
+        let buffer = Buffer::new("foo_bar.baz  qux");
+        assert_eq!(
+            (buffer.word_at(2), buffer.word_at(12), buffer.word_at(16)),
+            (0..7, 12..13, 13..16)
+        );
+    }
+
+    fn field_window(text: &str, cx: &mut gpui::TestAppContext) -> gpui::WindowHandle<TextField> {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::Theme::default());
+            cx.bind_keys(bindings());
+        });
+        let text = text.to_owned();
+        let window = cx.add_window(move |window, cx| {
+            let field = TextField::new(&text, window, cx);
+            window.focus(&field.focus_handle);
+            field
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    fn text_of(window: gpui::WindowHandle<TextField>, cx: &mut gpui::TestAppContext) -> String {
+        window
+            .update(cx, |field, _, _| field.text().to_owned())
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn cmd_z_should_undo_typing_and_cmd_shift_z_redo_it(cx: &mut gpui::TestAppContext) {
+        let window = field_window("", cx);
+        cx.simulate_input(window.into(), "abc");
+        cx.simulate_keystrokes(window.into(), "backspace");
+        cx.simulate_keystrokes(window.into(), "cmd-z");
+        assert_eq!(text_of(window, cx), "abc");
+        cx.simulate_keystrokes(window.into(), "cmd-z");
+        assert_eq!(text_of(window, cx), "");
+        cx.simulate_keystrokes(window.into(), "cmd-shift-z");
+        assert_eq!(text_of(window, cx), "abc");
+    }
+
+    #[gpui::test]
+    fn the_edit_menus_actions_should_work_in_a_field(cx: &mut gpui::TestAppContext) {
+        let window = field_window("one two", cx);
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("three".into())));
+        // As the menu sends them: the editor's actions, to whatever has focus.
+        cx.dispatch_action(window.into(), e::SelectAll);
+        cx.dispatch_action(window.into(), e::Paste);
+        assert_eq!(text_of(window, cx), "three");
+        cx.dispatch_action(window.into(), e::Undo);
+        assert_eq!(text_of(window, cx), "one two");
+        cx.dispatch_action(window.into(), e::Redo);
+        cx.dispatch_action(window.into(), e::SelectAll);
+        cx.dispatch_action(window.into(), e::Copy);
+        cx.dispatch_action(window.into(), e::Cut);
+        assert_eq!(text_of(window, cx), "");
+        let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("three"));
+    }
+
+    #[gpui::test]
+    fn shift_alt_arrows_should_select_by_word(cx: &mut gpui::TestAppContext) {
+        let window = field_window("foo bar", cx);
+        cx.simulate_keystrokes(window.into(), "end alt-shift-left");
+        let selection = window
+            .update(cx, |field, _, _| field.buffer.selection())
+            .unwrap();
+        assert_eq!(selection, 4..7);
+        cx.simulate_keystrokes(window.into(), "home alt-shift-right");
+        let selection = window
+            .update(cx, |field, _, _| field.buffer.selection())
+            .unwrap();
+        assert_eq!(selection, 0..3);
+    }
+
+    #[gpui::test]
+    fn a_double_click_should_select_the_word(cx: &mut gpui::TestAppContext) {
+        let window = field_window("foo bar", cx);
+        let selection = window
+            .update(cx, |field, _, cx| {
+                field.clicked(5, 2, false, cx);
+                field.buffer.selection()
+            })
+            .unwrap();
+        assert_eq!(selection, 4..7);
+    }
+
+    #[gpui::test]
+    fn a_click_should_commit_the_preedit(cx: &mut gpui::TestAppContext) {
+        let window = field_window("", cx);
+        let marked = window
+            .update(cx, |field, window, cx| {
+                field.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+                field.mouse_down(&MouseDownEvent::default(), window, cx);
+                field.buffer.marked.clone()
+            })
+            .unwrap();
+        assert_eq!((marked, text_of(window, cx)), (None, "zhong".to_owned()));
+        // Undoing the committed composition goes back to before it began.
+        cx.simulate_keystrokes(window.into(), "cmd-z");
+        assert_eq!(text_of(window, cx), "");
     }
 }
