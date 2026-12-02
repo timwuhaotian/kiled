@@ -95,6 +95,10 @@ const RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 const RECENT_LIMIT: usize = 30;
 
 /// The menu's width; rows are 24 px tall with 1 px of padding around the box.
+/// Notices shown at once; an older one gives way to a newer.
+const MAX_NOTICES: usize = 5;
+/// How long an info notice stays before it goes by itself.
+const INFO_NOTICE_LIFETIME: Duration = Duration::from_secs(8);
 const MENU_WIDTH: f32 = 220.;
 const MENU_ROW_HEIGHT: f32 = 24.;
 
@@ -221,6 +225,26 @@ struct TitleBar {
     edited: bool,
 }
 
+/// How much a notice matters: an info one goes away by itself, the others stay until
+/// dismissed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
+/// A message to the user, over the bottom right of the editor.
+#[derive(Clone, Debug)]
+struct Notice {
+    /// Tells this notice from a later one with the same text, for its expiry.
+    id: u64,
+    text: SharedString,
+    level: Level,
+    /// Reported by the config files: applying them again replaces it.
+    config: bool,
+}
+
 /// Theme colors copied out so `cx` stays free for listeners while rendering.
 #[derive(Clone, Copy)]
 struct Chrome {
@@ -276,7 +300,9 @@ pub struct Workspace {
     /// Files opened lately, the latest first, for Quick Open.
     recent: Vec<PathBuf>,
     sidebar: bool,
-    notices: Vec<SharedString>,
+    /// The oldest first, at most [`MAX_NOTICES`].
+    notices: Vec<Notice>,
+    next_notice: u64,
     config: config::Stamp,
     back: Vec<Location>,
     forward: Vec<Location>,
@@ -300,6 +326,8 @@ pub struct Workspace {
     context_menu_focus: FocusHandle,
     /// What had focus before the menu opened, to give it back on close.
     context_menu_prev_focus: Option<FocusHandle>,
+    /// What had focus before the picker opened, to give it back on Escape.
+    picker_prev_focus: Option<FocusHandle>,
 }
 
 impl Focusable for Workspace {
@@ -343,10 +371,25 @@ impl Workspace {
             cx.observe(&lsp, |_, _, cx| cx.notify()),
             cx.subscribe_in(&lsp, window, |this, _, event: &LspEvent, _, cx| {
                 let LspEvent::Message(message) = event;
-                this.notices.push(message.clone());
-                cx.notify();
+                // Servers only get to show errors and warnings.
+                this.push_notice(message.clone(), Level::Warning, cx);
             }),
             cx.subscribe_in(&tree, window, Self::on_tree_event),
+            // Escape clears the notices besides whatever else it does (closing the find bar,
+            // collapsing cursors): watched rather than bound, so it isn't taken from those.
+            cx.observe_keystrokes({
+                let own = window.window_handle();
+                move |this, event, window, cx| {
+                    if window.window_handle() == own
+                        && event.keystroke.key == "escape"
+                        && !event.keystroke.modifiers.modified()
+                        && !this.notices.is_empty()
+                    {
+                        this.notices.clear();
+                        cx.notify();
+                    }
+                }
+            }),
         ];
         let mut this = Self {
             focus_handle: cx.focus_handle(),
@@ -362,7 +405,8 @@ impl Workspace {
             listing: Listing::Never,
             recent: Vec::new(),
             sidebar: launch.sidebar,
-            notices,
+            notices: Vec::new(),
+            next_notice: 0,
             config: config::stamp(),
             back: Vec::new(),
             forward: Vec::new(),
@@ -380,7 +424,9 @@ impl Workspace {
             context_menu: None,
             context_menu_focus: cx.focus_handle(),
             context_menu_prev_focus: None,
+            picker_prev_focus: None,
         };
+        this.show_launch_notices(notices, cx);
         if let Some(folder) = launch.folder {
             this.set_folder(Some(folder), cx);
         }
@@ -468,9 +514,7 @@ impl Workspace {
         let path = match created {
             Ok(path) => path,
             Err(err) => {
-                self.notices
-                    .push(format!("Can't create {name}: {err}.").into());
-                cx.notify();
+                self.push_notice(format!("Can't create {name}: {err}."), Level::Error, cx);
                 return;
             }
         };
@@ -489,9 +533,11 @@ impl Workspace {
                 let old = from
                     .file_name()
                     .map_or_else(|| from.to_string_lossy(), |name| name.to_string_lossy());
-                self.notices
-                    .push(format!("Can't rename {old} to {name}: {err}.").into());
-                cx.notify();
+                self.push_notice(
+                    format!("Can't rename {old} to {name}: {err}."),
+                    Level::Error,
+                    cx,
+                );
                 return;
             }
         };
@@ -535,9 +581,11 @@ impl Workspace {
             (affected && editor.is_dirty()).then(|| editor.title())
         });
         if let Some(title) = dirty {
-            self.notices
-                .push(format!("{title} has unsaved changes. Save or close it first.").into());
-            cx.notify();
+            self.push_notice(
+                format!("{title} has unsaved changes. Save or close it first."),
+                Level::Warning,
+                cx,
+            );
             return;
         }
         let name = path
@@ -564,19 +612,21 @@ impl Workspace {
                     editor.is_dirty() && editor.path().is_some_and(|open| open.starts_with(&path))
                 });
                 if dirty {
-                    this.notices.push(
+                    this.push_notice(
                         format!(
                             "Can't move {name} to the Trash: an open file has unsaved changes. Save or close that file first."
-                        )
-                        .into(),
+                        ),
+                        Level::Warning,
+                        cx,
                     );
-                    cx.notify();
                     return;
                 }
                 if let Err(err) = files::move_to_trash(&path) {
-                    this.notices
-                        .push(format!("Can't move {name} to the Trash: {err}.").into());
-                    cx.notify();
+                    this.push_notice(
+                        format!("Can't move {name} to the Trash: {err}."),
+                        Level::Error,
+                        cx,
+                    );
                     return;
                 }
                 // From the back, so removing one doesn't shift the next one's index.
@@ -632,9 +682,7 @@ impl Workspace {
                 let name = path
                     .file_name()
                     .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
-                self.notices
-                    .push(format!("Can't open {name}: {err}.").into());
-                cx.notify();
+                self.push_notice(format!("Can't open {name}: {err}."), Level::Error, cx);
                 return None;
             }
         };
@@ -732,9 +780,9 @@ impl Workspace {
             } => {
                 self.show_tree_menu(path.clone(), *is_dir, *position, window, cx);
             }
+            // A refused name: the field stays open to fix it, so the hint can go by itself.
             TreeEvent::Notice(message) => {
-                self.notices.push(message.clone().into());
-                cx.notify();
+                self.push_notice(message.clone(), Level::Info, cx);
             }
         }
     }
@@ -1095,7 +1143,7 @@ impl Workspace {
                     let saved =
                         target.update(cx, |editor, cx| editor.save_as(path, folder.as_deref(), cx));
                     if let Ok(Err(err)) = saved {
-                        this.notices.push(err.into());
+                        this.push_notice(err, Level::Error, cx);
                     }
                     this.tree.update(cx, FileTree::refresh);
                     cx.notify();
@@ -1453,8 +1501,7 @@ impl Workspace {
             return;
         }
         if let Err(err) = editor.update(cx, Editor::reload) {
-            self.notices.push(err.into());
-            cx.notify();
+            self.push_notice(err, Level::Error, cx);
         }
     }
 
@@ -1541,33 +1588,104 @@ impl Workspace {
             if dirty {
                 if !conflict {
                     editor.update(cx, |editor, _| editor.conflict = true);
-                    self.notices.push(
+                    self.push_notice(
                         format!(
                             "{title} changed on disk. Your unsaved edits are kept; saving asks before replacing the file."
-                        )
-                        .into(),
+                        ),
+                        Level::Warning,
+                        cx,
                     );
                 }
             } else if let Err(err) = editor.update(cx, Editor::reload) {
-                self.notices.push(err.into());
+                self.push_notice(err, Level::Error, cx);
             }
         }
         cx.notify();
     }
 
     /// Also called by the Settings window right after it writes a file.
-    pub fn reload_config_if_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn reload_config_if_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stamp = config::stamp();
         if stamp != self.config {
             self.config = stamp;
-            self.notices = config::apply(cx);
+            let notices = config::apply(cx);
+            self.replace_config_notices(notices, cx);
             self.base_font_size = f32::from(cx.global::<Settings>().font_size);
             self.sync_blink(window, cx);
             for editor in &self.editors {
                 editor.update(cx, |_, cx| cx.notify());
             }
+            // The explorer is a cached view: without this it keeps the old theme.
+            self.tree.update(cx, |_, cx| cx.notify());
+            window.refresh();
             cx.notify();
         }
+    }
+
+    // ── notices ───────────────────────────────────────────────────────────────────────
+
+    /// Shows `text`; the same text already showing moves to the end instead of stacking.
+    fn push_notice(&mut self, text: impl Into<SharedString>, level: Level, cx: &mut Context<Self>) {
+        self.add_notice(text.into(), level, false, cx);
+    }
+
+    /// What came up before the window opened: the config files' problems (told apart, so
+    /// a reload replaces them), then the session's.
+    fn show_launch_notices(&mut self, notices: Vec<SharedString>, cx: &mut Context<Self>) {
+        for text in notices {
+            if config::is_config_notice(&text, cx) {
+                self.push_config_notice(text, cx);
+            } else {
+                self.push_notice(text, Level::Warning, cx);
+            }
+        }
+    }
+
+    fn push_config_notice(&mut self, text: SharedString, cx: &mut Context<Self>) {
+        self.add_notice(text, Level::Warning, true, cx);
+    }
+
+    fn add_notice(
+        &mut self,
+        text: SharedString,
+        level: Level,
+        config: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.notices.retain(|notice| notice.text != text);
+        let id = self.next_notice;
+        self.next_notice += 1;
+        self.notices.push(Notice {
+            id,
+            text,
+            level,
+            config,
+        });
+        let excess = self.notices.len().saturating_sub(MAX_NOTICES);
+        self.notices.drain(..excess);
+        if level == Level::Info {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(INFO_NOTICE_LIFETIME).await;
+                let _ = this.update(cx, |this, cx| this.dismiss_notice(id, cx));
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// The config files' problems as of now: those of the last reload go, any other
+    /// notice (a failed save, a file changed on disk) stays.
+    fn replace_config_notices(&mut self, notices: Vec<SharedString>, cx: &mut Context<Self>) {
+        self.notices.retain(|notice| !notice.config);
+        for text in notices {
+            self.push_config_notice(text, cx);
+        }
+        cx.notify();
+    }
+
+    fn dismiss_notice(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.notices.retain(|notice| notice.id != id);
+        cx.notify();
     }
 
     /// Runs one cursor timer, only while blinking is on and the window is active, for the
@@ -1710,10 +1828,11 @@ impl Workspace {
             return;
         }
         let files = self.quick_open_files(cx);
-        let (table, _) = keymap::resolve(config::read_keymap().ok().flatten().as_deref());
+        let table = config::keymap_table(cx).to_vec();
         let lines = self
             .active_editor()
             .map_or(0, |editor| editor.read(cx).document().rope().len_lines());
+        self.picker_prev_focus = window.focused(cx);
         let picker = cx.new(|cx| Picker::new(prefix, files, &table, lines, window, cx));
         let subscription = cx.subscribe_in(&picker, window, Self::on_picker_event);
         self.editor_subscriptions
@@ -1723,11 +1842,31 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(picker) = self.picker.take() {
-            self.editor_subscriptions.remove(&picker.entity_id());
+    /// Closes the picker. Focus moves only if the picker still had it: when it closed
+    /// because the focus went elsewhere (the explorer, a context menu), it stays there.
+    /// `to_editor` sends it to the editor (a file or line was picked) rather than back to
+    /// where it was before the picker opened.
+    fn close_picker(&mut self, to_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let prev = self.picker_prev_focus.take();
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        self.editor_subscriptions.remove(&picker.entity_id());
+        let own = picker.focus_handle(cx);
+        // A menu opened over the picker gives focus back to the editor, not to the field
+        // that is now gone.
+        if self.context_menu_prev_focus.as_ref() == Some(&own) {
+            self.context_menu_prev_focus = None;
+            if let Some(editor) = self.active_editor() {
+                self.context_menu_prev_focus = Some(editor.focus_handle(cx));
+            }
         }
-        self.focus_editor(window, cx);
+        if own.contains_focused(window, cx) || window.focused(cx).is_none() {
+            match prev.filter(|_| !to_editor) {
+                Some(prev) => window.focus(&prev),
+                None => self.focus_editor(window, cx),
+            }
+        }
         cx.notify();
     }
 
@@ -1780,7 +1919,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let event = event.clone();
-        self.close_picker(window, cx);
+        // Escape gives the focus back to where it was (the explorer, say); what was picked
+        // happens in the editor.
+        let to_editor = !matches!(event, PickerEvent::Dismissed);
+        self.close_picker(to_editor, window, cx);
         match event {
             PickerEvent::Open(path) => {
                 // A typed path is absolute, and `join` keeps it as it is.
@@ -1936,10 +2078,7 @@ fn report(
             true
         }
         Ok(Err(err)) => {
-            let _ = this.update(cx, |this, cx| {
-                this.notices.push(err.into());
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.push_notice(err, Level::Error, cx));
             false
         }
         Err(_) => false,
@@ -2146,7 +2285,7 @@ impl Workspace {
                 )
                 .into_any_element()
         } else {
-            div()
+            keeps_focus(div())
                 .px_3()
                 .pt_2()
                 .flex()
@@ -2185,7 +2324,7 @@ impl Workspace {
             .border_color(chrome.divider)
             .child(title_strip("sidebar-titlebar").h(px(TOP_BAR)).flex_none())
             .children(header.map(|header| {
-                div()
+                keeps_focus(div())
                     .h(px(26.))
                     .px_3()
                     .flex()
@@ -2218,8 +2357,8 @@ impl Workspace {
                 self.tab(index, editor, folder, chrome, cx)
             })
             .collect();
-        div()
-            .id("tab-bar")
+        // The gaps between and around the tabs leave the keys with the editor.
+        keeps_focus(div().id("tab-bar"))
             .h(px(TOP_BAR))
             .flex_none()
             .flex()
@@ -2335,6 +2474,8 @@ impl Workspace {
                         .flex_none()
                         .text_size(px(11.))
                         .text_color(chrome.muted)
+                        // Full contrast on a hovered tab, as its title has.
+                        .group_hover("tab", |style| style.text_color(chrome.text))
                         .child(folder),
                 )
             })
@@ -2395,9 +2536,9 @@ impl Workspace {
     fn render_status(&self, chrome: Chrome, cx: &mut Context<Self>) -> impl IntoElement {
         let mut left: Vec<AnyElement> = Vec::new();
         let mut right: Vec<AnyElement> = Vec::new();
-        if let Some(editor) = self.active_editor() {
-            let editor = editor.read(cx);
-            left.push(problems(editor.problem_counts(), chrome));
+        if let Some(entity) = self.active_editor() {
+            let editor = entity.read(cx);
+            left.push(problems(editor.problem_counts(), entity.clone(), chrome));
             if let Some((status, failed)) = editor
                 .server
                 .and_then(|server| self.lsp.read(cx).status(server))
@@ -2445,7 +2586,8 @@ impl Workspace {
                     .into_any_element(),
             );
         }
-        div()
+        keeps_focus(div())
+            .debug_selector(|| "status-bar".to_owned())
             .h(px(STATUS_BAR))
             .flex_none()
             .px_3()
@@ -2496,10 +2638,11 @@ impl Workspace {
         )
     }
 
-    fn render_empty(chrome: Chrome) -> impl IntoElement {
-        let (table, _) = keymap::resolve(config::read_keymap().ok().flatten().as_deref());
+    fn render_empty(chrome: Chrome, cx: &App) -> impl IntoElement {
+        // Resolved when the config was applied: no reading keymap.toml while drawing.
+        let table = config::keymap_table(cx);
         let row = |command: Command| {
-            let keys = keymap::keys_for(&table, command)
+            let keys = keymap::keys_for(table, command)
                 .first()
                 .map(|keys| keymap::display(keys))
                 .unwrap_or_default();
@@ -2572,7 +2715,11 @@ impl Render for Tooltip {
 }
 
 /// Errors and warnings in the active file; a click goes to the next one.
-fn problems((errors, warnings): (usize, usize), chrome: Chrome) -> AnyElement {
+fn problems(
+    (errors, warnings): (usize, usize),
+    editor: Entity<Editor>,
+    chrome: Chrome,
+) -> AnyElement {
     let count = |count: usize, symbol: &str, color: Hsla| {
         div()
             .text_color(if count > 0 { color } else { chrome.muted })
@@ -2585,8 +2732,11 @@ fn problems((errors, warnings): (usize, usize), chrome: Chrome) -> AnyElement {
         .cursor_pointer()
         .child(count(errors, "⊗", chrome.failure))
         .child(count(warnings, "⚠", chrome.warning))
-        .on_click(|_: &ClickEvent, window, cx| {
-            window.dispatch_action(Box::new(crate::editor::NextProblem), cx);
+        // Sent to the editor itself: an action dispatched from here would start wherever the
+        // focus is, and may never reach it.
+        .on_click(move |_: &ClickEvent, window, cx| {
+            editor.update(cx, |editor, cx| editor.next_problem(window, cx));
+            window.focus(&editor.focus_handle(cx));
         })
         .into_any_element()
 }
@@ -2594,11 +2744,17 @@ fn problems((errors, warnings): (usize, usize), chrome: Chrome) -> AnyElement {
 /// The part of the top bar that is the window's title bar: a double-click there does what
 /// System Settings ▸ Desktop & Dock says a title-bar double-click does.
 fn title_strip(id: &'static str) -> Stateful<gpui::Div> {
-    div().id(id).on_click(|event: &ClickEvent, window, _| {
+    keeps_focus(div().id(id)).on_click(|event: &ClickEvent, window, _| {
         if event.click_count() == 2 {
             window.titlebar_double_click();
         }
     })
+}
+
+/// Window chrome that can't take the keys: a press on it leaves the focus where it was,
+/// rather than letting the window's root take it from the editor.
+fn keeps_focus<E: InteractiveElement>(element: E) -> E {
+    element.on_any_mouse_down(|_, window, _| window.prevent_default())
 }
 
 /// Draws the open context menu at its position, above everything else in the window.
@@ -2693,6 +2849,68 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// The notices, newest at the bottom, over the editor's bottom right corner: clear of
+    /// the find bar at its top, and above the status bar.
+    fn render_notices(&self, chrome: Chrome, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        keeps_focus(div().id("notices"))
+            .absolute()
+            .bottom(px(STATUS_BAR + 10.))
+            .right(px(20.))
+            .max_w(px(460.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .occlude()
+            .children(self.notices.iter().map(|notice| {
+                let id = notice.id;
+                let color = match notice.level {
+                    Level::Info => chrome.accent,
+                    Level::Warning => chrome.warning,
+                    Level::Error => chrome.failure,
+                };
+                div()
+                    .debug_selector(move || format!("notice-{id}"))
+                    .flex()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .bg(chrome.banner)
+                    .border_1()
+                    .border_color(chrome.divider)
+                    .text_size(px(12.))
+                    .text_color(chrome.text)
+                    .child(div().w(px(3.)).flex_none().bg(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pl_3()
+                            .py_2()
+                            .child(notice.text.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("dismiss-notice", id))
+                            .debug_selector(move || format!("dismiss-notice-{id}"))
+                            .flex_none()
+                            .m_1()
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(chrome.muted)
+                            .hover(|style| style.bg(chrome.hover).text_color(chrome.text))
+                            .child("×")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.dismiss_notice(id, cx);
+                            })),
+                    )
+            }))
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.drawn {
@@ -2707,37 +2925,9 @@ impl Render for Workspace {
             Some(editor) => AnyView::from(editor.clone())
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
-            None => Self::render_empty(chrome).into_any_element(),
+            None => Self::render_empty(chrome, cx).into_any_element(),
         };
-        let notices = (!self.notices.is_empty()).then(|| {
-            div()
-                .id("notices")
-                .absolute()
-                .top(px(TOP_BAR + 10.))
-                .right(px(20.))
-                .max_w(px(460.))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .cursor_pointer()
-                .occlude()
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.notices.clear();
-                    cx.notify();
-                }))
-                .children(self.notices.iter().map(|notice| {
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(chrome.banner)
-                        .border_1()
-                        .border_color(chrome.divider)
-                        .text_size(px(12.))
-                        .text_color(chrome.text)
-                        .child(notice.clone())
-                }))
-        });
+        let notices = (!self.notices.is_empty()).then(|| self.render_notices(chrome, cx));
         let picker = self.picker.clone().map(|picker| {
             div()
                 .absolute()
@@ -3503,7 +3693,7 @@ mod tests {
     #[gpui::test]
     fn a_right_click_in_the_editor_should_copy_the_line(cx: &mut TestAppContext) {
         let dir = scratch("editor-menu");
-        let (_, cx) = workspace(
+        let (workspace, cx) = workspace(
             Launch {
                 folder: Some(dir.clone()),
                 files: vec![SavedFile {
@@ -3515,7 +3705,16 @@ mod tests {
             },
             cx,
         );
-        let point = gpui::point(px(400.), px(200.));
+        // On the line itself: a right click moves the caret there, as in VS Code.
+        let line = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_editor()
+                .unwrap()
+                .read(cx)
+                .point_of(0)
+                .unwrap()
+        });
+        let point = gpui::point(line.x + px(20.), line.y + px(4.));
         cx.simulate_mouse_down(point, MouseButton::Right, gpui::Modifiers::none());
         cx.simulate_mouse_up(point, MouseButton::Right, gpui::Modifiers::none());
         cx.run_until_parked();
@@ -3745,5 +3944,174 @@ mod tests {
             (session.active_path, session.active),
             (Some(dir.join("notes.txt")), 0)
         );
+    }
+
+    fn notice_texts(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        workspace.read_with(cx, |this, _| {
+            this.notices
+                .iter()
+                .map(|notice| notice.text.to_string())
+                .collect()
+        })
+    }
+
+    fn one_file(dir: &Path) -> Launch {
+        Launch {
+            files: vec![SavedFile {
+                path: dir.join("notes.txt"),
+                line: 1,
+                column: 1,
+            }],
+            ..Launch::default()
+        }
+    }
+
+    #[gpui::test]
+    fn a_config_reload_should_keep_a_save_error_notice(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(Launch::default(), cx);
+        workspace.update(cx, |this, cx| {
+            this.replace_config_notices(vec!["Invalid config.toml: old".into()], cx);
+            this.push_notice("Can't save notes.txt: disk full.", Level::Error, cx);
+            this.replace_config_notices(vec!["Invalid config.toml: new".into()], cx);
+        });
+        assert_eq!(
+            notice_texts(&workspace, cx),
+            [
+                "Can't save notes.txt: disk full.",
+                "Invalid config.toml: new"
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn notices_should_be_capped_and_not_repeated(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(Launch::default(), cx);
+        workspace.update(cx, |this, cx| {
+            for index in 0..7 {
+                this.push_notice(format!("problem {index}"), Level::Error, cx);
+            }
+            this.push_notice("problem 3", Level::Error, cx);
+        });
+        assert_eq!(
+            notice_texts(&workspace, cx),
+            [
+                "problem 2",
+                "problem 4",
+                "problem 5",
+                "problem 6",
+                "problem 3"
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn an_info_notice_should_go_by_itself_and_an_error_stay(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(Launch::default(), cx);
+        workspace.update(cx, |this, cx| {
+            this.push_notice("hint", Level::Info, cx);
+            this.push_notice("failure", Level::Error, cx);
+        });
+        cx.executor()
+            .advance_clock(INFO_NOTICE_LIFETIME + Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(notice_texts(&workspace, cx), ["failure"]);
+    }
+
+    #[gpui::test]
+    fn a_notice_should_close_on_its_own_cross_and_all_on_escape(cx: &mut TestAppContext) {
+        let dir = scratch("notice-dismiss");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        let first = workspace.update(cx, |this, cx| {
+            this.push_notice("first", Level::Error, cx);
+            this.push_notice("second", Level::Error, cx);
+            this.notices[0].id
+        });
+        cx.run_until_parked();
+        assert_eq!(first, 0);
+        let cross = cx
+            .debug_bounds("dismiss-notice-0")
+            .expect("the first notice's ×");
+        cx.simulate_click(cross.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let after_click = notice_texts(&workspace, cx);
+        let editor_focused = workspace.update_in(cx, |this, window, cx| {
+            this.active_editor()
+                .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(
+            (after_click, editor_focused, notice_texts(&workspace, cx)),
+            (vec!["second".to_owned()], true, vec![])
+        );
+    }
+
+    #[gpui::test]
+    fn clicks_on_the_window_chrome_should_leave_the_editor_focused(cx: &mut TestAppContext) {
+        let dir = scratch("chrome-focus");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        let editor_focused = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |this, window, cx| {
+                this.active_editor()
+                    .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
+            })
+        };
+        let before = editor_focused(cx);
+        let status = cx.debug_bounds("status-bar").expect("the status bar");
+        cx.simulate_click(status.center(), gpui::Modifiers::none());
+        let after_status = editor_focused(cx);
+        // Past the only tab: the empty end of the tab strip.
+        let gap = gpui::point(status.right() - px(20.), px(TOP_BAR / 2.));
+        cx.simulate_click(gap, gpui::Modifiers::none());
+        assert_eq!(
+            (before, after_status, editor_focused(cx)),
+            (true, true, true)
+        );
+    }
+
+    #[gpui::test]
+    fn escape_in_the_picker_should_give_the_explorer_its_focus_back(cx: &mut TestAppContext) {
+        let dir = scratch("picker-explorer");
+        let (workspace, cx) = workspace(
+            Launch {
+                folder: Some(dir.clone()),
+                sidebar: true,
+                ..one_file(&dir)
+            },
+            cx,
+        );
+        cx.simulate_keystrokes("cmd-shift-e cmd-p");
+        let opened = workspace.read_with(cx, |this, _| this.picker.is_some());
+        cx.simulate_keystrokes("escape");
+        let tree_focused = workspace.update_in(cx, |this, window, cx| {
+            this.picker.is_none() && this.tree.focus_handle(cx).is_focused(window)
+        });
+        assert_eq!((opened, tree_focused), (true, true));
+    }
+
+    #[gpui::test]
+    fn a_menu_opened_over_the_picker_should_keep_its_focus(cx: &mut TestAppContext) {
+        let dir = scratch("picker-menu");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        // Blur is only told in an active window.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-p");
+        let tab = gpui::point(px(TRAFFIC_LIGHTS + 20.), px(TOP_BAR / 2.));
+        cx.simulate_mouse_down(tab, MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(tab, MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let menu_focused = workspace.update_in(cx, |this, window, _| {
+            this.picker.is_none()
+                && this.context_menu.is_some()
+                && this.context_menu_focus.is_focused(window)
+        });
+        cx.simulate_keystrokes("escape");
+        let editor_focused = workspace.update_in(cx, |this, window, cx| {
+            this.context_menu.is_none()
+                && this
+                    .active_editor()
+                    .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
+        });
+        assert_eq!((menu_focused, editor_focused), (true, true));
     }
 }

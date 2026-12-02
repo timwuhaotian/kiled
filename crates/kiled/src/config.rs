@@ -5,10 +5,11 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::LazyLock,
     time::SystemTime,
 };
 
-use gpui::{App, AppContext as _, SharedString};
+use gpui::{App, AppContext as _, Global, SharedString};
 use kiled_core::files;
 
 use crate::{
@@ -41,6 +42,31 @@ pub fn stamp() -> Stamp {
         settings: modified("config.toml"),
         keymap: modified("keymap.toml"),
     }
+}
+
+/// What the last [`apply`] made of the files, so drawing and opening the picker don't read
+/// `keymap.toml` from disk again.
+struct Applied {
+    /// The resolved shortcuts, user entries over the defaults.
+    keymap: Vec<(String, keymap::Command)>,
+    /// The problems it reported, so a window can tell them from its other notices.
+    notices: Vec<SharedString>,
+}
+
+impl Global for Applied {}
+
+/// The shortcuts in effect: as of the last [`apply`], or the defaults before any.
+pub fn keymap_table(cx: &App) -> &[(String, keymap::Command)] {
+    static DEFAULTS: LazyLock<Vec<(String, keymap::Command)>> =
+        LazyLock::new(|| keymap::resolve(None).0);
+    cx.try_global::<Applied>()
+        .map_or(DEFAULTS.as_slice(), |applied| applied.keymap.as_slice())
+}
+
+/// Whether `notice` is one of the problems the last [`apply`] reported.
+pub fn is_config_notice(notice: &str, cx: &App) -> bool {
+    cx.try_global::<Applied>()
+        .is_some_and(|applied| applied.notices.iter().any(|own| own == notice))
 }
 
 /// Reads `path`; a missing file is `Ok(None)`.
@@ -161,6 +187,10 @@ pub fn apply(cx: &mut App) -> Vec<SharedString> {
             .chain(update_window::bindings())
             .chain(workspace::bindings()),
     );
+    cx.set_global(Applied {
+        keymap: table,
+        notices: notices.clone(),
+    });
     // A menu shows the keys bound when it was set, so it is set again with these.
     cx.set_menus(crate::menus(cx));
     notices
