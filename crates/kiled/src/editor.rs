@@ -11,14 +11,15 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, KeyBinding, KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString, Stateful, Subscription, Task,
-    UTF16Selection, Window, actions, div, point, prelude::*, px,
+    App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, KeyBinding, KeyContext, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString,
+    Stateful, Subscription, Task, UTF16Selection, Window, actions, canvas, div, point, prelude::*,
+    px,
 };
 use kiled_core::{
-    document::{Diagnostic, Document, Position, offset_of},
-    files::{self, Stamp},
+    document::{Diagnostic, Document, Position},
+    files::{self, DiskState, Stamp},
     language::{self, Language},
     lsp::protocol,
     movement, ops,
@@ -135,6 +136,17 @@ pub fn bindings() -> Vec<KeyBinding> {
 /// The cursor blinks this often while the window is active and nothing is typed.
 pub const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
+/// How often a drag held above or below the editor scrolls it: once a frame.
+const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(16);
+
+/// What an editor was when a background read of its file began, for
+/// [`Editor::apply_reload`] to tell whether that read is still wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReloadToken {
+    stamp: Option<Stamp>,
+    revision: u64,
+}
+
 /// What an editor tells its workspace.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditorEvent {
@@ -197,12 +209,26 @@ pub struct Geometry {
     pub scrollbar: Option<Bounds<Pixels>>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of the view, not a state machine"
+)]
 pub struct Editor {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) doc: Document,
     path: Option<PathBuf>,
     /// The file as last read or written, to notice changes made elsewhere.
     stamp: Option<Stamp>,
+    /// Where the path led through its symlinks when last read or written: a save refuses
+    /// to write elsewhere if a link was changed meanwhile.
+    target: Option<PathBuf>,
+    /// The file was deleted or moved away on disk: the tab counts as unsaved, so closing
+    /// it asks first, and saving writes it again.
+    deleted: bool,
+    /// The mixed-line-endings notice was handed out ([`Self::open_notice`]).
+    notice_shown: bool,
+    /// The title and dirty state last told with [`EditorEvent::TitleChanged`].
+    shown_title: Option<(SharedString, bool)>,
     /// "Untitled-N" while it has no path.
     untitled: u32,
     pub(crate) lsp: Entity<Lsp>,
@@ -218,6 +244,10 @@ pub struct Editor {
     drag: Option<Drag>,
     /// The pointer's offset from the scrollbar thumb's top while dragging it.
     scrollbar_drag: Option<Pixels>,
+    /// Where the pointer last was during a text drag, for the autoscroll to go on from.
+    drag_position: Option<Point<Pixels>>,
+    /// Scrolls while a text drag is held above or below the editor.
+    autoscroll: Option<Task<()>>,
     /// Cmd-D started from a bare cursor, so it matches whole words.
     whole_word_search: bool,
     pub(crate) find: Option<FindBar>,
@@ -266,6 +296,10 @@ impl Editor {
             doc,
             path,
             stamp,
+            target: None,
+            deleted: false,
+            notice_shown: false,
+            shown_title: None,
             untitled,
             lsp,
             server: None,
@@ -278,6 +312,8 @@ impl Editor {
             last_input: Instant::now(),
             drag: None,
             scrollbar_drag: None,
+            drag_position: None,
+            autoscroll: None,
             whole_word_search: false,
             find: None,
             completion: None,
@@ -303,20 +339,60 @@ impl Editor {
         self.doc.language()
     }
 
-    /// The tab's title: the file name, or "Untitled-N".
+    /// The tab's title: the file name, or "Untitled-N"; "(deleted)" follows the name of a
+    /// file gone from disk.
     pub fn title(&self) -> SharedString {
         match &self.path {
-            Some(path) => path
-                .file_name()
-                .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
-                .into_owned()
-                .into(),
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
+                if self.deleted {
+                    format!("{name} (deleted)").into()
+                } else {
+                    name.into_owned().into()
+                }
+            }
             None => format!("Untitled-{}", self.untitled).into(),
         }
     }
 
+    /// Unsaved edits, or a file deleted on disk: either way closing it loses something.
     pub fn is_dirty(&self) -> bool {
-        self.doc.is_dirty()
+        self.doc.is_dirty() || self.deleted
+    }
+
+    /// Records where the path led through its symlinks when it was read
+    /// ([`files::Loaded::target`]): a save then refuses to write elsewhere if a link is
+    /// changed meanwhile.
+    #[allow(dead_code, reason = "for the workspace to call when it opens a file")]
+    pub fn set_target(&mut self, target: PathBuf) {
+        self.target = Some(target);
+    }
+
+    /// Tells once, after opening, what reading the file changed that saving will keep: its
+    /// mixed line endings (or lone `\r`) became the one ending it is saved with.
+    #[allow(dead_code, reason = "for the workspace to show after opening a file")]
+    pub fn open_notice(&mut self) -> Option<String> {
+        if self.notice_shown || !self.doc.had_mixed_endings() {
+            return None;
+        }
+        self.notice_shown = true;
+        Some(format!(
+            "{} had mixed line endings; they are shown as line breaks and will be saved as {}.",
+            self.title(),
+            self.doc.line_ending().label()
+        ))
+    }
+
+    /// Tells the workspace if the title or dirty state changed since it was last told, so
+    /// the tab and window title aren't redone for every key.
+    fn title_changed(&mut self, cx: &mut Context<Self>) {
+        let now = (self.title(), self.is_dirty());
+        if self.shown_title.as_ref() != Some(&now) {
+            self.shown_title = Some(now);
+            cx.emit(EditorEvent::TitleChanged);
+        }
     }
 
     /// The LSP URI of its file.
@@ -373,12 +449,13 @@ impl Editor {
         if version.is_some_and(|version| version != self.lsp_version) {
             return;
         }
-        let rope = self.doc.rope();
+        let doc = &self.doc;
         let diagnostics = list
             .into_iter()
             .map(|item| {
-                let start = offset_of(rope, item.start);
-                let end = offset_of(rope, item.end).max(start);
+                // Positions in the text the server knows: past the IME's preedit.
+                let start = doc.from_server(item.start);
+                let end = doc.from_server(item.end).max(start);
                 Diagnostic {
                     range: start..end,
                     severity: item.severity,
@@ -392,36 +469,25 @@ impl Editor {
     }
 
     /// Saves to its path. A file changed on disk since it was read is the caller's to ask
-    /// about first ([`Self::changed_on_disk`]).
+    /// about first ([`Self::changed_on_disk`]); one deleted there is written again.
     ///
     /// # Errors
-    /// If it has no path, or writing fails.
+    /// If it has no path, writing fails, or its symlinks now lead elsewhere than when it was
+    /// read or last written.
     pub fn save(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.commit_marked(cx);
         let path = self
             .path
             .clone()
             .ok_or("Can't save an untitled file. Use Save As to choose a name and location.")?;
-        let text = self.doc.text_for_save();
-        let stamp = files::save(&path, &text).map_err(|err| {
-            format!(
-                "Can't save {}: {err}. Your edits are still in the editor.",
-                path.display()
-            )
-        })?;
-        self.stamp = Some(stamp);
-        self.conflict = false;
-        self.doc.mark_saved();
-        if let (Some(server), Some(uri)) = (self.server, self.uri()) {
-            self.lsp.update(cx, |lsp, _| lsp.did_save(server, &uri));
-        }
-        cx.emit(EditorEvent::TitleChanged);
-        cx.notify();
+        let target = self.target.clone();
+        let saved = self.write(&path, target.as_deref(), cx)?;
+        self.saved(saved, cx);
         Ok(())
     }
 
     /// Saves to `path` and keeps editing it there: its language may change, and with it the
-    /// server.
+    /// server. The file is written first: if that fails, the editor stays as it was, on its
+    /// old path and server.
     ///
     /// # Errors
     /// If writing fails.
@@ -431,16 +497,55 @@ impl Editor {
         folder: Option<&Path>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let saved = self.write(&path, None, cx)?;
         self.detach_server(cx);
         let language = language::for_path(&path);
         self.path = Some(path);
-        self.stamp = None;
         if language != self.doc.language() {
             self.doc.set_language(language);
         }
-        self.save(cx)?;
+        self.saved(saved, cx);
         self.attach_server(folder, cx);
         Ok(())
+    }
+
+    /// Writes the text to `path`, ending a composition first.
+    fn write(
+        &mut self,
+        path: &Path,
+        target: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> Result<files::Saved, String> {
+        self.commit_marked(cx);
+        let text = self.doc.text_for_save();
+        files::save_file(path, &text, target).map_err(|err| {
+            format!(
+                "Can't save {}: {err}. Your edits are still in the editor.",
+                path.display()
+            )
+        })
+    }
+
+    /// The text was written: it is clean, the server hears of it (with the text, if it
+    /// asked), and what the save couldn't keep is told.
+    fn saved(&mut self, saved: files::Saved, cx: &mut Context<Self>) {
+        // Without a stamp from the written file, its path's is next best: a later change
+        // there still shows.
+        self.stamp = saved.stamp.or_else(|| files::stamp(&saved.target).ok());
+        self.target = Some(saved.target);
+        self.conflict = false;
+        self.deleted = false;
+        self.doc.mark_saved();
+        self.message = saved
+            .warning
+            .map(|warning| format!("Saved, but {warning}").into());
+        if let (Some(server), Some(uri)) = (self.server, self.uri()) {
+            let text = self.doc.text_for_server();
+            self.lsp
+                .update(cx, |lsp, _| lsp.did_save_text(server, &uri, &text));
+        }
+        self.title_changed(cx);
+        cx.notify();
     }
 
     /// Its file was renamed on disk (from the explorer): follow it to `path` without
@@ -449,23 +554,59 @@ impl Editor {
     pub fn moved_to(&mut self, path: PathBuf, folder: Option<&Path>, cx: &mut Context<Self>) {
         self.detach_server(cx);
         let language = language::for_path(&path);
-        self.stamp = files::stamp(&path).ok();
+        // A rename moves the ctime but not the contents: what they hashed to stays known,
+        // so a later metadata-only change isn't taken for an edit.
+        let old = self.stamp;
+        self.stamp = files::stamp(&path).ok().map(|new| Stamp {
+            contents: old.and_then(|old| old.contents),
+            ..new
+        });
+        self.target = None;
+        self.deleted = false;
         self.path = Some(path);
         if language != self.doc.language() {
             self.doc.set_language(language);
         }
         self.conflict = false;
         self.attach_server(folder, cx);
-        cx.emit(EditorEvent::TitleChanged);
+        self.title_changed(cx);
         cx.notify();
     }
 
-    /// The file on disk is not what was last read or written here.
+    /// The file on disk is not what was last read or written here. One deleted or moved
+    /// away isn't: see [`Self::check_disk`].
     pub fn changed_on_disk(&self) -> bool {
-        match (&self.path, self.stamp) {
-            (Some(path), Some(stamp)) => files::stamp(path).is_ok_and(|now| now != stamp),
+        match &self.path {
+            Some(path) if self.stamp.is_some() => {
+                files::disk_state(path, &self.stamp) == DiskState::Changed
+            }
             _ => false,
         }
+    }
+
+    /// Looks at the file on disk. One deleted or moved away leaves the tab unsaved and
+    /// titled "(deleted)", so that closing it asks first and saving writes it again; one
+    /// that came back is taken as before.
+    #[allow(
+        dead_code,
+        reason = "for the workspace to call when the window is activated"
+    )]
+    pub fn check_disk(&mut self, cx: &mut Context<Self>) -> DiskState {
+        let Some(path) = &self.path else {
+            return DiskState::Unchanged;
+        };
+        let state = match files::disk_state(path, &self.stamp) {
+            // Never read or written: nothing to compare with.
+            DiskState::Changed if self.stamp.is_none() => DiskState::Unchanged,
+            state => state,
+        };
+        let deleted = state == DiskState::Missing;
+        if deleted != self.deleted {
+            self.deleted = deleted;
+            self.title_changed(cx);
+            cx.notify();
+        }
+        state
     }
 
     /// Takes the file's new contents from disk, as one undoable step.
@@ -477,18 +618,50 @@ impl Editor {
             .path
             .clone()
             .ok_or("Can't reload an untitled file. Save it first.")?;
-        let (text, stamp) = files::load(&path).map_err(|err| {
+        let loaded = files::load_file(&path).map_err(|err| {
             format!(
                 "Can't reload {}: {err}. The editor's contents are unchanged.",
                 path.display()
             )
         })?;
-        self.doc.reload(&text);
-        self.stamp = Some(stamp);
-        self.conflict = false;
-        self.edited(cx);
-        cx.emit(EditorEvent::TitleChanged);
+        self.take_loaded(loaded, cx);
         Ok(())
+    }
+
+    /// What the editor is now, to give [`Self::apply_reload`] with a read begun now.
+    #[allow(dead_code, reason = "for the workspace's background reads")]
+    pub fn reload_token(&self) -> ReloadToken {
+        ReloadToken {
+            stamp: self.stamp,
+            revision: self.doc.revision(),
+        }
+    }
+
+    /// Takes contents read in the background, as [`Self::reload`] does, unless the editor
+    /// changed since the read began (`token`): saved meanwhile, or edited. Returns whether
+    /// it took them.
+    #[allow(dead_code, reason = "for the workspace's background reads")]
+    pub fn apply_reload(
+        &mut self,
+        loaded: files::Loaded,
+        token: ReloadToken,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.stamp != token.stamp || !self.doc.is_current(token.revision) {
+            return false;
+        }
+        self.take_loaded(loaded, cx);
+        true
+    }
+
+    fn take_loaded(&mut self, loaded: files::Loaded, cx: &mut Context<Self>) {
+        self.doc.reload(&loaded.text);
+        self.stamp = Some(loaded.stamp);
+        self.target = Some(loaded.target);
+        self.conflict = false;
+        self.deleted = false;
+        self.edited(cx);
+        self.title_changed(cx);
     }
 
     // ── after every change ────────────────────────────────────────────────────────────
@@ -509,7 +682,7 @@ impl Editor {
         self.message = None;
         self.refresh_completion(cx);
         self.moved(cx);
-        cx.emit(EditorEvent::TitleChanged);
+        self.title_changed(cx);
     }
 
     /// The cursors moved (or the text changed): scroll to them and keep the cursor solid.
@@ -552,11 +725,12 @@ impl Editor {
         }
     }
 
-    /// Focus left: no drag can continue, and hover dies with the pointer's attention.
+    /// Focus left: no drag can continue, and hover dies with the pointer's attention,
+    /// along with one still being asked for.
     fn blurred(&mut self, cx: &mut Context<Self>) {
-        self.drag = None;
-        self.scrollbar_drag = None;
+        self.end_drag();
         self.hover = None;
+        self.hover_task = None;
         cx.notify();
     }
 
@@ -617,6 +791,7 @@ impl Editor {
         self.scroll_left = (self.scroll_left + x).max(px(0.));
         self.reveal = None;
         self.hover = None;
+        self.hover_task = None;
         cx.notify();
     }
 
@@ -952,8 +1127,7 @@ impl Editor {
 
     /// Jumps to an LSP position (Go to Definition from another file, Go to Line).
     pub fn go_to(&mut self, start: Position, end: Position, cx: &mut Context<Self>) {
-        let rope = self.doc.rope();
-        let range = offset_of(rope, start)..offset_of(rope, end);
+        let range = self.doc.from_server(start)..self.doc.from_server(end);
         self.select_and_center(range, cx);
     }
 
@@ -983,6 +1157,11 @@ impl Editor {
     // ── mouse ─────────────────────────────────────────────────────────────────────────
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Control-click is the Mac's right click.
+        if event.modifiers.control {
+            self.context_click(event.position, window, cx);
+            return;
+        }
         window.focus(&self.focus_handle);
         if let Some(track) = self.geometry.and_then(|geometry| geometry.scrollbar)
             && track.contains(&event.position)
@@ -1047,24 +1226,145 @@ impl Editor {
         self.moved(cx);
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.scrollbar_drag.is_some() {
-            if event.pressed_button == Some(MouseButton::Left) {
-                self.drag_scrollbar(event.position, cx);
-            } else {
-                self.scrollbar_drag = None;
+    /// A right click (or Control-click): the cursor moves there unless it lands in a
+    /// selection, which the menu then acts on, and the workspace shows the menu.
+    fn context_click(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Keeps the menu's focus: without it, the editor takes focus back after this
+        // handler runs.
+        window.prevent_default();
+        let on_scrollbar = self
+            .geometry
+            .and_then(|geometry| geometry.scrollbar)
+            .is_some_and(|track| track.contains(&position));
+        if !on_scrollbar && let Some(offset) = self.offset_at(position) {
+            let selected = self.doc.selections().iter().any(|selection| {
+                !selection.is_empty() && (selection.start()..=selection.end()).contains(&offset)
+            });
+            if !selected {
+                self.motion(cx, |doc| {
+                    doc.set_selections(Selections::single(Selection::cursor(offset)));
+                });
             }
+        }
+        cx.emit(EditorEvent::ContextMenu { position });
+    }
+
+    /// The pointer moved over the editor: a drag is the window-level listener's
+    /// ([`Self::window_mouse_move`]), so this only hovers.
+    fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.is_none() && self.scrollbar_drag.is_none() {
+            self.hover_at(event.position, event.modifiers.platform, window, cx);
+        }
+    }
+
+    fn dragging(&self) -> bool {
+        self.drag.is_some() || self.scrollbar_drag.is_some()
+    }
+
+    /// The pointer moved anywhere in the window: a drag that began here follows it past the
+    /// editor's edges, where the editor's own handlers don't hear it.
+    fn window_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !event.dragging() {
+            // The button went up where no release was heard (outside the window).
+            self.end_drag();
             return;
         }
-        let Some(drag) = self.drag.clone() else {
-            self.hover_at(event.position, event.modifiers.platform, window, cx);
+        if self.scrollbar_drag.is_some() {
+            self.drag_scrollbar(event.position, cx);
+            return;
+        }
+        self.drag_position = Some(event.position);
+        self.drag_to(event.position, cx);
+        if self.overshoot(event.position) != px(0.) && self.autoscroll.is_none() {
+            self.start_autoscroll(cx);
+        }
+    }
+
+    /// The button went up: any drag ends.
+    fn end_drag(&mut self) {
+        self.drag = None;
+        self.scrollbar_drag = None;
+        self.drag_position = None;
+        self.autoscroll = None;
+    }
+
+    /// How far `position` is above (negative) or below the editor; zero inside it.
+    fn overshoot(&self, position: Point<Pixels>) -> Pixels {
+        let Some(geometry) = self.geometry else {
+            return px(0.);
+        };
+        let bounds = geometry.bounds;
+        if position.y < bounds.top() {
+            position.y - bounds.top()
+        } else if position.y > bounds.bottom() {
+            position.y - bounds.bottom()
+        } else {
+            px(0.)
+        }
+    }
+
+    /// Scrolls a frame at a time while the drag is held above or below the editor.
+    fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
+        self.autoscroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AUTOSCROLL_INTERVAL).await;
+                let going = this
+                    .update(cx, |this, cx| {
+                        let going = this.autoscroll_step(cx);
+                        if !going {
+                            this.autoscroll = None;
+                        }
+                        going
+                    })
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// One frame of autoscroll: faster the farther the pointer is past the edge, and the
+    /// selection follows to the line now at that edge. Returns whether to go on.
+    fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(geometry), Some(position), true) =
+            (self.geometry, self.drag_position, self.drag.is_some())
+        else {
+            return false;
+        };
+        let over = self.overshoot(position);
+        if over == px(0.) {
+            return false;
+        }
+        let lines = over / geometry.line_height / 2.;
+        let lines = lines.signum() * lines.abs().clamp(0.25, 8.);
+        self.scroll_top = (self.scroll_top + lines).clamp(0., self.max_scroll_top());
+        self.drag_to(position, cx);
+        true
+    }
+
+    /// Extends the dragged selection to `position`. Past the top or bottom edge it goes to
+    /// the line at that edge, and the autoscroll does the scrolling.
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some(drag), Some(geometry)) = (self.drag.clone(), self.geometry) else {
             return;
         };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
-            return;
-        }
-        let Some(offset) = self.offset_at(event.position) else {
+        let outside = self.overshoot(position) != px(0.);
+        let bounds = geometry.bounds;
+        let edge = point(
+            position.x,
+            // Not `clamp`: an editor shorter than half a line would panic it.
+            position
+                .y
+                .min(bounds.bottom() - geometry.line_height / 2.)
+                .max(bounds.top()),
+        );
+        let Some(offset) = self.offset_at(edge) else {
             return;
         };
         let rope = self.doc.rope().clone();
@@ -1112,6 +1412,10 @@ impl Editor {
         }
         self.doc.set_selections(selections);
         self.moved(cx);
+        if outside {
+            // The autoscroll moves the view; revealing the head would fight it.
+            self.reveal = None;
+        }
     }
 
     fn start_scrollbar_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1193,28 +1497,46 @@ impl Editor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|_, event: &MouseDownEvent, window, cx| {
-                    // Keeps the menu's focus: without it, the editor takes focus
-                    // back after this handler runs.
-                    window.prevent_default();
-                    cx.emit(EditorEvent::ContextMenu {
-                        position: event.position,
-                    });
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.context_click(event.position, window, cx);
                 }),
             )
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.drag = None;
-                    this.scrollbar_drag = None;
-                }),
-            )
             .on_scroll_wheel(cx.listener(Self::scroll_wheel));
         let root = bind_editing(root, cx);
         let root = bind_motion(root, cx);
-        bind_language(root, cx).child(EditorElement::new(cx.entity()))
+        bind_language(root, cx)
+            .child(EditorElement::new(cx.entity()))
+            .child(drag_listeners(cx.entity()))
     }
+}
+
+/// Hears a drag's moves and its release anywhere in the window (capture phase, once per
+/// event): past the editor's edges its own handlers don't. Window listeners live one
+/// frame, so this registers them at every paint; the move listener is there even when no
+/// drag is, as a press's first moves arrive before the next frame.
+fn drag_listeners(editor: Entity<Editor>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, (), window, _| {
+            let mover = editor.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && mover.read(cx).dragging() {
+                    mover.update(cx, |editor, cx| editor.window_mouse_move(event, cx));
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture
+                    && event.button == MouseButton::Left
+                    && editor.read(cx).dragging()
+                {
+                    editor.update(cx, |editor, _| editor.end_drag());
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// Clipboard metadata marking whole lines copied from bare cursors.
@@ -1725,11 +2047,249 @@ pub(crate) mod tests {
                 adding: false,
             });
             editor.scrollbar_drag = Some(px(4.));
+            editor.hover_task = Some(Task::ready(()));
             editor.blurred(cx);
         });
         let dragging = editor.read_with(cx, |editor, _| {
-            (editor.drag.is_some(), editor.scrollbar_drag.is_some())
+            (
+                editor.drag.is_some(),
+                editor.scrollbar_drag.is_some(),
+                editor.hover_task.is_some(),
+            )
         });
-        assert_eq!(dragging, (false, false));
+        assert_eq!(dragging, (false, false, false));
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kiled-editor-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An editor on `path`, read from disk as the workspace opens a file.
+    fn editor_on<'a>(
+        path: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        let loaded = files::load_file(path).unwrap();
+        let (editor, cx) = editor_with(&loaded.text, path.to_str(), cx);
+        editor.update(cx, |editor, _| {
+            editor.stamp = Some(loaded.stamp);
+            editor.set_target(loaded.target);
+        });
+        (editor, cx)
+    }
+
+    #[gpui::test]
+    fn deleted_file_should_make_tab_dirty(cx: &mut TestAppContext) {
+        let path = scratch("deleted").join("a.txt");
+        std::fs::write(&path, "x\n").unwrap();
+        let (editor, cx) = editor_on(&path, cx);
+        std::fs::remove_file(&path).unwrap();
+        let (state, title, dirty) = editor.update(cx, |editor, cx| {
+            (editor.check_disk(cx), editor.title(), editor.is_dirty())
+        });
+        let saved = editor.update(cx, Editor::save);
+        let after = editor.read_with(cx, |editor, _| (editor.title(), editor.is_dirty()));
+        assert_eq!(
+            (state, title.as_ref(), dirty, saved, after),
+            (
+                DiskState::Missing,
+                "a.txt (deleted)",
+                true,
+                Ok(()),
+                ("a.txt".into(), false)
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x\n");
+    }
+
+    #[gpui::test]
+    fn a_chmod_should_not_count_as_a_change_on_disk(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch("chmod").join("a.txt");
+        std::fs::write(&path, "x\n").unwrap();
+        let (editor, cx) = editor_on(&path, cx);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let changed = editor.read_with(cx, |editor, _| editor.changed_on_disk());
+        assert!(!changed);
+    }
+
+    #[gpui::test]
+    fn failed_save_as_should_keep_old_path(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("save-as");
+        let old = dir.join("a.txt");
+        std::fs::write(&old, "x\n").unwrap();
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (editor, cx) = editor_on(&old, cx);
+        let (saved, path, changed) = editor.update(cx, |editor, cx| {
+            let saved = editor.save_as(locked.join("b.rs"), None, cx);
+            (saved, editor.path.clone(), editor.changed_on_disk())
+        });
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(saved.is_err());
+        assert_eq!((path, changed), (Some(old), false));
+    }
+
+    #[gpui::test]
+    fn a_symlink_changed_since_reading_should_refuse_the_save(cx: &mut TestAppContext) {
+        let dir = scratch("symlink");
+        let (a, b, link) = (dir.join("a"), dir.join("b"), dir.join("link"));
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let (editor, cx) = editor_on(&link, cx);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        let saved = editor.update(cx, Editor::save);
+        assert!(saved.is_err_and(|err| err.contains("now leads to")));
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b\n");
+    }
+
+    #[gpui::test]
+    fn a_reload_read_before_an_edit_should_not_be_applied(cx: &mut TestAppContext) {
+        let path = scratch("reload").join("a.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let (editor, cx) = editor_on(&path, cx);
+        let stale = editor.read_with(cx, |editor, _| editor.reload_token());
+        std::fs::write(&path, "two\n").unwrap();
+        cx.simulate_input("x");
+        let took_stale = editor.update(cx, |editor, cx| {
+            editor.apply_reload(files::load_file(&path).unwrap(), stale, cx)
+        });
+        let fresh = editor.read_with(cx, |editor, _| editor.reload_token());
+        let took_fresh = editor.update(cx, |editor, cx| {
+            editor.apply_reload(files::load_file(&path).unwrap(), fresh, cx)
+        });
+        assert_eq!(
+            (took_stale, took_fresh, text(&editor, cx)),
+            (false, true, "two\n".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn mixed_line_endings_should_be_told_once(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("a\r\nb\nc\r\n", Some("a.txt"), cx);
+        let notices = editor.update(cx, |editor, _| (editor.open_notice(), editor.open_notice()));
+        assert_eq!(
+            notices,
+            (
+                Some("a.txt had mixed line endings; they are shown as line breaks and will be saved as CRLF.".to_owned()),
+                None
+            )
+        );
+    }
+
+    /// Counts the editor's events of `kind`.
+    fn count_events(
+        editor: &Entity<Editor>,
+        kind: fn(&EditorEvent) -> bool,
+        cx: &mut VisualTestContext,
+    ) -> std::rc::Rc<std::cell::Cell<usize>> {
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = count.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(editor, move |_, event: &EditorEvent, _| {
+                if kind(event) {
+                    counter.set(counter.get() + 1);
+                }
+            })
+            .detach();
+        });
+        count
+    }
+
+    #[gpui::test]
+    fn typing_should_tell_the_title_changed_only_when_it_did(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("", Some("a.txt"), cx);
+        let titles = count_events(&editor, |event| *event == EditorEvent::TitleChanged, cx);
+        cx.simulate_input("abc");
+        assert_eq!(titles.get(), 1);
+    }
+
+    #[gpui::test]
+    fn right_and_control_click_should_move_the_caret_outside_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, cx) = editor_with("aaaa\nbbbb\n", None, cx);
+        cx.run_until_parked();
+        let menus = count_events(
+            &editor,
+            |event| matches!(event, EditorEvent::ContextMenu { .. }),
+            cx,
+        );
+        let (inside, outside) = editor.update(cx, |editor, _| {
+            editor
+                .doc
+                .set_selections(Selections::single(Selection::new(0, 3)));
+            let lh = editor.geometry.unwrap().line_height;
+            let at = |p: Point<Pixels>| point(p.x + px(1.), p.y + lh / 2.);
+            (
+                at(editor.point_of(1).unwrap()),
+                at(editor.point_of(7).unwrap()),
+            )
+        });
+        let right = |position| MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        cx.simulate_event(right(inside));
+        let kept = editor.read_with(cx, |editor, _| editor.doc.selections().primary().range());
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            modifiers: Modifiers::control(),
+            ..right(outside)
+        });
+        let moved = editor.read_with(cx, |editor, _| editor.doc.selections().primary().range());
+        assert_eq!((kept, moved, menus.get()), (0..3, 7..7, 2));
+    }
+
+    #[gpui::test]
+    fn dragging_below_the_editor_should_select_and_scroll_past_the_last_visible_line(
+        cx: &mut TestAppContext,
+    ) {
+        let text = "line\n".repeat(500);
+        let (editor, cx) = editor_with(&text, None, cx);
+        cx.run_until_parked();
+        let (start, geometry) = editor.read_with(cx, |editor, _| {
+            (editor.point_of(0).unwrap(), editor.geometry.unwrap())
+        });
+        let start = point(start.x + px(1.), start.y + geometry.line_height / 2.);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        let below = point(
+            start.x,
+            geometry.bounds.bottom() + geometry.line_height * 4.,
+        );
+        cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::none());
+        let line = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| {
+                let rope = editor.doc.rope();
+                rope.char_to_line(editor.doc.selections().primary().head)
+            })
+        };
+        let first = line(&editor, cx);
+        cx.executor().advance_clock(AUTOSCROLL_INTERVAL * 20);
+        cx.run_until_parked();
+        let later = line(&editor, cx);
+        cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::none());
+        let (dragging, scrolling, scroll_top) = editor.read_with(cx, |editor, _| {
+            (
+                editor.dragging(),
+                editor.autoscroll.is_some(),
+                editor.scroll_top,
+            )
+        });
+        let visible = geometry.visible_lines;
+        assert!(first + 2 >= visible, "{first} of {visible}");
+        assert!(later > first + 5, "{later} after {first}");
+        assert!(scroll_top > 5.);
+        assert_eq!((dragging, scrolling), (false, false));
     }
 }

@@ -89,6 +89,44 @@ pub(crate) fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Clears `O_NONBLOCK` on `file`, which was opened with it only so that opening a pipe
+/// swapped in for a regular file couldn't hang: reads of the regular file then wait for
+/// their data, as on a network volume that would otherwise answer `EAGAIN`.
+pub(crate) fn set_blocking(file: &File) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    // SAFETY: fcntl with F_GETFL takes a descriptor that stays open while `file` is
+    // borrowed, and touches no memory of ours.
+    #[expect(unsafe_code, reason = "Darwin FFI")]
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK == 0 {
+        return Ok(());
+    }
+    // SAFETY: as above; F_SETFL takes the flags as a plain integer.
+    #[expect(unsafe_code, reason = "Darwin FFI")]
+    let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether `file` has `O_NONBLOCK` set, for tests of [`set_blocking`].
+#[cfg(test)]
+pub(crate) fn is_nonblocking(file: &File) -> io::Result<bool> {
+    // SAFETY: as in `set_blocking`.
+    #[expect(unsafe_code, reason = "Darwin FFI")]
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(flags & libc::O_NONBLOCK != 0)
+    }
+}
+
 /// Makes a named pipe at `path`, for tests of what isn't a file.
 #[cfg(test)]
 pub(crate) fn mkfifo(path: &Path) -> io::Result<()> {

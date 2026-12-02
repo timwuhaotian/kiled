@@ -228,6 +228,9 @@ pub fn load_file(path: &Path) -> Result<Loaded, LoadError> {
     if !meta.is_file() {
         return Err(LoadError::NotAFile);
     }
+    // Now known to be a regular file: reads wait for their data again rather than risk an
+    // `EAGAIN` that would fail the open.
+    sys::set_blocking(&file)?;
     if meta.len() > OPEN_LIMIT {
         return Err(LoadError::TooLarge(meta.len() >> 20));
     }
@@ -864,6 +867,21 @@ mod tests {
         fs::write(dir.join("latin1"), b"caf\xe9").unwrap();
         assert!(matches!(load(&dir.join("bin")), Err(LoadError::Binary)));
         assert!(matches!(load(&dir.join("latin1")), Err(LoadError::NotUtf8)));
+    }
+
+    #[test]
+    fn set_blocking_should_clear_the_nonblocking_flag_load_opens_with() {
+        let dir = scratch("blocking");
+        let path = dir.join("a");
+        fs::write(&path, "x").unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let before = sys::is_nonblocking(&file).unwrap();
+        sys::set_blocking(&file).unwrap();
+        assert_eq!((before, sys::is_nonblocking(&file).unwrap()), (true, false));
     }
 
     #[test]

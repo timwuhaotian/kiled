@@ -338,17 +338,8 @@ impl Lsp {
         );
     }
 
-    /// The document was saved. A server that wants the saved text gets none from this: see
-    /// [`Self::did_save_text`].
-    pub fn did_save(&self, id: ServerId, uri: &str) {
-        if let Some(client) = self.running(id).and_then(|server| server.client.as_ref()) {
-            client.notify("textDocument/didSave", protocol::did_save(uri, None));
-        }
-    }
-
     /// The document was saved as `rope`, which goes along for a server that asked for it
     /// (`includeText`).
-    #[allow(dead_code, reason = "for the editor and workspace to call")]
     pub fn did_save_text(&self, id: ServerId, uri: &str, rope: &Rope) {
         let Some(server) = self.running(id) else {
             return;
@@ -360,19 +351,6 @@ impl Lsp {
                 protocol::did_save(uri, text.as_deref()),
             );
         }
-    }
-
-    /// Sends a request to a running server, cancelled with it if the returned future is
-    /// dropped first. It fails with the error's message only: see [`Self::request_with`] for
-    /// its code ([`RequestError::is_stale`](kiled_core::lsp::RequestError::is_stale)).
-    pub fn request(
-        &self,
-        id: ServerId,
-        method: &str,
-        params: Value,
-    ) -> Option<impl Future<Output = Result<Value, String>> + Send + 'static + use<>> {
-        let request = self.request_with(id, method, params, Duration::MAX)?;
-        Some(async move { request.await.map_err(|err| err.message) })
     }
 
     /// Sends a request to a running server that is given up on after `timeout` (never, for
