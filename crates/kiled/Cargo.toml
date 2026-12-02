@@ -24,6 +24,8 @@ ropey.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+# Format-preserving edits of the user's config (settings.rs set_key/unset_key).
+toml_edit = "0.25"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["leak-detection", "test-support"] }

@@ -35,12 +35,9 @@ repository = "https://github.com/zed-industries/zed"
 resolver = "2"
 
 [features]
-default = [
-    "font-kit",
-    "wayland",
-    "x11",
-    "windows-manifest",
-]
+# Modified for Kil (KIL.md): macOS-only fork — upstream defaults are
+# ["font-kit", "wayland", "x11", "windows-manifest"].
+default = ["font-kit"]
 inspector = ["gpui_macros/inspector"]
 leak-detection = ["backtrace"]
 macos-blade = [
@@ -160,6 +157,17 @@ package = "gpui_http_client"
 
 [dependencies.image]
 version = "0.25.1"
+# Modified for Kil (KIL.md): only the codecs gpui's Image element and the macOS
+# clipboard's to_image_data decode; upstream keeps default-formats (avif → ravif).
+default-features = false
+features = [
+    "bmp",
+    "gif",
+    "jpeg",
+    "png",
+    "tiff",
+    "webp",
+]
 
 [dependencies.inventory]
 version = "0.3.19"

@@ -1,9 +1,33 @@
 # gpui 0.2.2, as Kil uses it
 
 This is [gpui](https://crates.io/crates/gpui) 0.2.2 (Apache-2.0, see `LICENSE-APACHE`) from
-crates.io, with Kil's changes below (and a fix for newer Rust). The root `Cargo.toml` puts it
-in place of the published crate with `[patch.crates-io]`. The examples were left out, and so were their `[[example]]`
-entries in `Cargo.toml`.
+crates.io, with Kil's changes below (a fix for newer Rust, and trimmed default features). The
+root `Cargo.toml` puts it in place of the published crate with `[patch.crates-io]`. The examples
+were left out, and so were their `[[example]]` entries in `Cargo.toml`.
+
+## The manifest change: defaults for a macOS-only fork
+
+Upstream's default features are `font-kit`, `wayland`, `x11`, `windows-manifest`. Kiled runs on
+macOS only, and the `wayland`/`x11` features enable root-level optional dependencies
+(`blade-graphics`, `blade-macros`, `blade-util`, `bytemuck`) — unlike the rest of their dep
+lists, which are `cfg`-gated to Linux — so a plain `cargo build` of Kiled compiled blade's whole
+tree for a renderer whose module is only reached with `macos-blade` or on Linux.
+`windows-manifest` only picks build.rs's Windows resource path, which never runs off Windows.
+
+The defaults are now just `font-kit` (the macOS text system's rasterizer).
+`crates/kiled/Cargo.toml`'s dev-dependencies still enable `test-support`, which re-enables
+`wayland`/`x11` (and the blade tree) for test builds — harmless on macOS, and it can't be
+avoided: `test-support` lists them.
+
+`image` is `default-features = false` with `bmp`, `gif`, `jpeg`, `png`, `tiff` and `webp` —
+exactly the codecs `src/elements/img.rs` and `src/platform.rs`'s clipboard `to_image_data`
+decode on macOS (macOS's pasteboard probe tries Png/Jpeg/Tiff/Webp/Gif/Bmp). Upstream's
+`default-formats` also pulled `avif` (`ravif` → the `rav1e` AV1 encoder), `exr`, `rayon` and
+other codecs nothing in gpui can reach.
+
+Every changed place is marked `Modified for Kil`, as in Kil's copy:
+
+- `Cargo.toml`: `[features] default` and `[dependencies.image]`.
 
 ## The change: frames stop while a window has nothing to draw
 
@@ -74,5 +98,6 @@ gpui's warnings show, and Rust 1.94 warns that the untyped ones will become an e
 ## Updating gpui
 
 Copy the new version's crate from `~/.cargo/registry/src/*/gpui-<version>` here, without
-`examples/` and its `[[example]]` entries, and carry the change over by searching the old copy
-for `Modified for Kil`. Then measure idle CPU again as DESIGN.md §6.4 describes.
+`examples/` and its `[[example]]` entries, and carry the changes over by searching the old copy
+for `Modified for Kil` — including the two in `Cargo.toml` (`[features] default` and
+`[dependencies.image]`). Then measure idle CPU again as DESIGN.md §6.4 describes.

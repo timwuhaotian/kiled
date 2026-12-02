@@ -1,6 +1,7 @@
 //! `~/.config/kiled/config.toml` (DESIGN.md §9).
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
@@ -8,6 +9,7 @@ use std::{
 use gpui::{Global, Pixels, SharedString, px};
 use kiled_core::text::Indent;
 use serde::Deserialize;
+use toml_edit::{Decor, DocumentMut, Item};
 
 use crate::theme::ThemeName;
 
@@ -169,57 +171,133 @@ pub fn expand_home(text: &str) -> PathBuf {
     }
 }
 
-/// `text` with `key = value`: the line assigning `key` replaced, else one added before the
-/// first table (so it stays a top-level key). Other lines, comments included, are kept.
+/// `text` with the top-level `key = value`: an existing assignment's value replaced (its
+/// trailing comment kept), else one added after the other top-level keys. Edited as a TOML
+/// document, not line by line, so comments, line endings, multi-line values and a `[` inside
+/// a string all survive. `text` that isn't valid TOML is returned unchanged.
 pub fn set_key(text: &str, key: &str, value: &toml::Value) -> String {
-    let assignment = format!("{key} = {value}");
-    let mut found = false;
-    let mut in_table = false;
-    let mut out = String::with_capacity(text.len() + assignment.len() + 1);
-    for line in text.lines() {
-        if line.trim_start().starts_with('[') {
-            if !found {
-                out.push_str(&assignment);
-                out.push('\n');
-                found = true;
+    let Ok(mut value) = value.to_string().parse::<toml_edit::Value>() else {
+        return text.to_owned();
+    };
+    edit_document(text, |doc| {
+        let root = doc.as_table_mut();
+        // Assigned in place: `Table::insert` would also replace the key, and with it the
+        // comments above the line, which toml_edit keeps on the key.
+        match root.get_mut(key) {
+            Some(item) => {
+                if let Some(old) = item.as_value() {
+                    *value.decor_mut() = old.decor().clone();
+                }
+                *item = Item::Value(value);
             }
-            in_table = true;
+            None => {
+                root.insert(key, Item::Value(value));
+            }
         }
-        if !found && !in_table && assigns(line, key) {
-            found = true;
-            out.push_str(&assignment);
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    if !found {
-        out.push_str(&assignment);
-        out.push('\n');
-    }
-    out
+    })
 }
 
-/// `text` without the top-level lines assigning `key`, so the default applies again.
+/// `text` without the top-level assignment of `key`, so the default applies again. The
+/// comments and blank lines above it move to whatever follows. `text` that isn't valid TOML
+/// is returned unchanged.
 pub fn unset_key(text: &str, key: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_table = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with('[') {
-            in_table = true;
+    edit_document(text, |doc| {
+        let root = doc.as_table_mut();
+        if !root.get(key).is_some_and(Item::is_value) {
+            return;
         }
-        if in_table || !assigns(line, key) {
-            out.push_str(line);
-            out.push('\n');
+        let prefix = root
+            .key(key)
+            .and_then(|key| key.leaf_decor().prefix())
+            .and_then(|prefix| prefix.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let next = root
+            .iter()
+            .skip_while(|(other, _)| *other != key)
+            .skip(1)
+            .find(|(_, item)| item.is_value())
+            .map(|(next, _)| next.to_owned());
+        root.remove(key);
+        if prefix.is_empty() {
+            return;
         }
-    }
-    out
+        if let Some(mut next) = next.as_deref().and_then(|next| root.key_mut(next)) {
+            prepend(next.leaf_decor_mut(), &prefix);
+        } else if let Some(table) = first_table(root) {
+            prepend(table.decor_mut(), &prefix);
+        } else {
+            let trailing = doc.trailing().as_str().unwrap_or_default();
+            doc.set_trailing(format!("{prefix}{trailing}"));
+        }
+    })
 }
 
-fn assigns(line: &str, key: &str) -> bool {
-    line.trim_start()
-        .strip_prefix(key)
-        .is_some_and(|rest| rest.trim_start().starts_with('='))
+/// Parses `text`, applies `edit` and prints it again. A file whose every line ends in CRLF
+/// is edited with LF and given CRLF back, since `toml_edit` writes a bare LF after each line
+/// it prints.
+fn edit_document(text: &str, edit: impl FnOnce(&mut DocumentMut)) -> String {
+    let crlf = text.contains("\r\n") && text.matches('\n').count() == text.matches("\r\n").count();
+    let source = if crlf {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    };
+    let Ok(mut doc) = source.parse::<DocumentMut>() else {
+        return text.to_owned();
+    };
+    edit(&mut doc);
+    let out = doc.to_string();
+    if crlf { out.replace('\n', "\r\n") } else { out }
+}
+
+/// The first `[table]` or `[[array]]` header of `root` in the file, nested ones included:
+/// `[a.b]` alone makes `a` an implicit table, which has no header of its own.
+fn first_table(root: &mut toml_edit::Table) -> Option<&mut toml_edit::Table> {
+    let first = header_positions(root).min()?;
+    table_at(root, first)
+}
+
+fn headers(table: &toml_edit::Table) -> impl Iterator<Item = &toml_edit::Table> {
+    table.iter().flat_map(|(_, item)| match item {
+        Item::Table(table) => vec![table],
+        Item::ArrayOfTables(array) => array.iter().collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn header_positions(table: &toml_edit::Table) -> Box<dyn Iterator<Item = isize> + '_> {
+    Box::new(headers(table).flat_map(|table| {
+        let own = (!table.is_implicit() && !table.is_dotted())
+            .then(|| table.position())
+            .flatten();
+        own.into_iter().chain(header_positions(table))
+    }))
+}
+
+fn table_at(table: &mut toml_edit::Table, position: isize) -> Option<&mut toml_edit::Table> {
+    let children = table.iter_mut().flat_map(|(_, item)| match item {
+        Item::Table(table) => vec![table],
+        Item::ArrayOfTables(array) => array.iter_mut().collect(),
+        _ => Vec::new(),
+    });
+    for child in children {
+        if !child.is_implicit() && !child.is_dotted() && child.position() == Some(position) {
+            return Some(child);
+        }
+        if let Some(found) = table_at(child, position) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn prepend(decor: &mut Decor, text: &str) {
+    let old = decor
+        .prefix()
+        .and_then(|prefix| prefix.as_str())
+        .unwrap_or_default();
+    decor.set_prefix(format!("{text}{old}"));
 }
 
 /// `$XDG_CONFIG_HOME/kiled`, else `~/.config/kiled`.
@@ -324,7 +402,7 @@ mod tests {
         let text = "# mine\nfont_size = 13.0 # big\ncursor_blink = false\n";
         assert_eq!(
             set_key(text, "font_size", &toml::Value::Float(15.)),
-            "# mine\nfont_size = 15.0\ncursor_blink = false\n"
+            "# mine\nfont_size = 15.0 # big\ncursor_blink = false\n"
         );
     }
 
@@ -355,6 +433,86 @@ mod tests {
                 "sidebar_opacity"
             ),
             "# mine\ntheme = \"dusk\"\n"
+        );
+    }
+
+    #[test]
+    fn set_key_should_keep_crlf_line_endings() {
+        let text = "# mine\r\nfont_size = 13.0\r\n\r\n[servers]\r\ntaplo = []\r\n";
+        assert_eq!(
+            set_key(text, "font_size", &toml::Value::Float(15.)),
+            "# mine\r\nfont_size = 15.0\r\n\r\n[servers]\r\ntaplo = []\r\n"
+        );
+        assert_eq!(
+            set_key(text, "theme", &"paper".into()),
+            "# mine\r\nfont_size = 13.0\r\ntheme = \"paper\"\r\n\r\n[servers]\r\ntaplo = []\r\n"
+        );
+    }
+
+    #[test]
+    fn set_key_should_replace_a_multi_line_value_whole() {
+        let text = "font_family = \"\"\"\nMenlo\n\"\"\"\ntab_size = 2\n";
+        let written = set_key(text, "font_family", &"Monaco".into());
+        assert_eq!(written, "font_family = \"Monaco\"\ntab_size = 2\n");
+        assert_eq!(Settings::parse(&written).unwrap().tab_size, 2);
+    }
+
+    #[test]
+    fn set_key_should_not_take_a_bracket_inside_a_string_for_a_table() {
+        let text = "font_family = \"\"\"\n[Mono]\n\"\"\"\nfont_size = 13.0\n";
+        assert_eq!(
+            set_key(text, "font_size", &toml::Value::Float(15.)),
+            "font_family = \"\"\"\n[Mono]\n\"\"\"\nfont_size = 15.0\n"
+        );
+    }
+
+    #[test]
+    fn set_key_should_leave_invalid_toml_alone() {
+        assert_eq!(
+            set_key("font_size = = 1\n", "font_size", &toml::Value::Float(15.)),
+            "font_size = = 1\n"
+        );
+    }
+
+    #[test]
+    fn unset_key_should_keep_the_comment_above_the_assignment() {
+        assert_eq!(
+            unset_key("# mine\nsidebar_opacity = 0.5\n", "sidebar_opacity"),
+            "# mine\n"
+        );
+        assert_eq!(
+            unset_key(
+                "# mine\nsidebar_opacity = 0.5\n\n# servers\n[servers]\n",
+                "sidebar_opacity"
+            ),
+            "# mine\n\n# servers\n[servers]\n"
+        );
+        // `[a.b]` alone: `a` is implicit, so the comment goes above `[a.b]`'s header.
+        assert_eq!(
+            unset_key("# mine\nx = 1\n\n# b\n[a.b]\nc = 1\n", "x"),
+            "# mine\n\n# b\n[a.b]\nc = 1\n"
+        );
+    }
+
+    #[test]
+    fn unset_key_should_keep_crlf_and_leave_tables_alone() {
+        assert_eq!(
+            unset_key(
+                "theme = \"dusk\"\r\ntab_size = 2\r\n[servers]\r\ntab_size = []\r\n",
+                "tab_size"
+            ),
+            "theme = \"dusk\"\r\n[servers]\r\ntab_size = []\r\n"
+        );
+    }
+
+    #[test]
+    fn unset_key_should_not_take_a_bracket_inside_a_string_for_a_table() {
+        assert_eq!(
+            unset_key(
+                "font_family = \"\"\"\n[Mono]\n\"\"\"\ntab_size = 2\n",
+                "tab_size"
+            ),
+            "font_family = \"\"\"\n[Mono]\n\"\"\"\n"
         );
     }
 }
