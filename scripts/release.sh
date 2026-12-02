@@ -9,7 +9,7 @@
 # intact.
 #
 # Before the long build it checks what RELEASING.md asks for: on main, nothing uncommitted but the
-# release's own edits (Cargo.toml, Cargo.lock, CHANGELOG.md, README.md, the license notices), a
+# release's own edits (Cargo.toml, Cargo.lock, CHANGELOG.md, README.md, docs/website-seo.md, the license notices), a
 # bumped version with its CHANGELOG.md heading, and README.md's download link.
 #
 # Signing: KILED_SIGN_IDENTITY, default "Developer ID Application" (the one such identity in the
@@ -56,7 +56,7 @@ dmg="releases/Kiled-arm64.dmg"
 # Preflight, before the long build and notarization.
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || fail "releases are made on main (RELEASING.md)"
 dirty="$(git status --porcelain --untracked-files=no | cut -c4- |
-  grep -vxE 'Cargo\.toml|Cargo\.lock|CHANGELOG\.md|README\.md|packaging/THIRD-PARTY-LICENSES\.html' || true)"
+  grep -vxE 'Cargo\.toml|Cargo\.lock|CHANGELOG\.md|README\.md|docs/website-seo\.md|packaging/THIRD-PARTY-LICENSES\.html' || true)"
 [ -z "$dirty" ] || fail "commit or discard these first (RELEASING.md step 1):
 $dirty"
 # A bumped Cargo.toml reaches the lock only through cargo; the build below is --locked.

@@ -182,6 +182,7 @@ impl SettingsWindow {
             return;
         }
         self.recording = Some(command);
+        self.error = None;
         let settings = cx.entity().downgrade();
         self.recorder = Some(cx.intercept_keystrokes(move |event, window, cx| {
             // The interceptor runs inside this window's own key dispatch, and a window
@@ -206,6 +207,8 @@ impl SettingsWindow {
     fn stop_recording(&mut self, cx: &mut Context<Self>) {
         if self.recording.take().is_some() {
             self.recorder = None;
+            // A refused key's message only means something while recording.
+            self.error = None;
             cx.notify();
         }
     }
@@ -313,7 +316,6 @@ impl SettingsWindow {
     }
 }
 
-/// The sidebar opacity in effect: the file's, else the theme's.
 /// A printable key without ⌘, ⌃, ⌥ or fn: `a`, `shift-/`, `space`. F-keys and keys
 /// like Return or the arrows aren't printable, so they can be shortcuts on their own.
 fn typed_alone(event: &Keystroke) -> bool {
@@ -322,6 +324,7 @@ fn typed_alone(event: &Keystroke) -> bool {
     !held && (event.key == "space" || event.key.chars().count() == 1)
 }
 
+/// The sidebar opacity in effect: the file's, else the theme's.
 fn sidebar_opacity(file: &Settings) -> f32 {
     file.sidebar_opacity
         .unwrap_or_else(|| Theme::named(file.theme).sidebar_bg.a)
@@ -941,6 +944,20 @@ mod tests {
             .update(cx, |this, _, cx| this.record(Command::ToggleSidebar, cx))
             .unwrap();
         cx.simulate_keystrokes(settings.into(), "escape");
+        settings
+            .update(cx, |this, _, _| {
+                assert_eq!((this.recording, this.error.clone()), (None, None));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn escape_should_clear_a_refused_keys_message(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        settings
+            .update(cx, |this, _, cx| this.record(Command::ToggleSidebar, cx))
+            .unwrap();
+        cx.simulate_keystrokes(settings.into(), "a escape");
         settings
             .update(cx, |this, _, _| {
                 assert_eq!((this.recording, this.error.clone()), (None, None));
