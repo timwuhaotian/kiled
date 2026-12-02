@@ -66,8 +66,9 @@ fn open(server: &str, root: &Path, file: &str, language_id: &str) -> Option<Sess
         return None;
     };
     let (client, events) = Client::start(&program, spec.args, root, &path).ok()?;
-    let init =
-        block_on(client.request("initialize", protocol::initialize(root, Value::Null))).ok()?;
+    // The same options the app sends, so a server behaves here as it does there.
+    let options = spec.initialization_options();
+    let init = block_on(client.request("initialize", protocol::initialize(root, options))).ok()?;
     assert!(
         protocol::capabilities(&init).completion,
         "{server} completes"

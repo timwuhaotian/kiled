@@ -11,12 +11,13 @@ use kiled_core::{
     text::Indent,
 };
 
-/// A Rust file of about `lines` lines, made of copies of this crate's own sources.
+/// A Rust file of about `lines` lines, made of copies of this crate's sources as they were at
+/// commit 92eb470: a fixed input, so the numbers don't drift as the real sources change.
 fn large_rust(lines: usize) -> String {
     let sources = [
-        include_str!("../src/document.rs"),
-        include_str!("../src/ops.rs"),
-        include_str!("../src/syntax.rs"),
+        include_str!("fixtures/latency_document.rs.txt"),
+        include_str!("fixtures/latency_ops.rs.txt"),
+        include_str!("fixtures/latency_syntax.rs.txt"),
     ];
     let mut text = String::new();
     while text.lines().count() < lines {
