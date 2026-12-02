@@ -6,6 +6,77 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+- **Quitting from the Dock or logging out asks about unsaved files**, as ⌘Q does: Cancel
+  keeps Kiled open. Closing a window with changes saves the session and stops its servers.
+- **A Window menu** with Minimize (⌘M) and Zoom, and ⌘W with no tabs left closes the window,
+  as in VS Code.
+- **Language servers are found on your `PATH` first.** A project's own `node_modules/.bin`
+  is only a fallback, and only for a file inside the folder you opened, so opening a lone
+  file never runs a program from the folder it is in. `[servers]` commands still win.
+  Reopening a folder reuses its server, and diagnostics show for paths like `a+b` or
+  `@scope`.
+- **Restart Language Server** (Command Palette) restarts the server for the file in front.
+  A server that crashed or wasn't found is tried again when you come back to Kiled, at most
+  every 30 s, while its files are open.
+- **A file deleted on disk** keeps its tab, titled "(deleted)" and counted as unsaved, so
+  closing it asks and saving writes it back. You are told once.
+- **Safer saves.** A symlink pointed elsewhere since the file was opened is refused rather
+  than written through; a symlink deleted meanwhile is made again; a lost ACL is reported;
+  a change of permissions or attributes alone is no longer a conflict, and a change on disk
+  of the same size is caught. Save As suggests the file's own name and writes first, so a
+  failed one leaves the tab as it was; saving onto a file open in another tab replaces that
+  tab, asking first if it has changes. A file reached through a symlink, `..` or other
+  letter case opens in the tab it already has; hard links open in tabs of their own.
+- **The session** reopens the right tab in front, names files it couldn't reopen because
+  they were moved or deleted, and keeps a session file it can't read as
+  `session.toml.bak` instead of losing it.
+- **Mixed line endings** are noticed on open: a notice says what they will be saved as.
+  Edits from a formatter, completion or replace no longer add blank lines to CRLF files.
+- **Minified files no longer freeze the editor.** Syntax highlighting turns off while any
+  line is over 20,000 characters, and a notice says so; a 6.4 MB one-line JSON opens in 5 ms
+  and scrolls without stalling.
+- **Notices sit bottom right**, above the status bar, out of the find bar's way: at most
+  five, no repeats, each with its own close button. Information ones go after 8 s and
+  Escape clears them; warnings and errors stay until closed.
+- **An unknown key in `config.toml`** is named in a notice and skipped; the rest of the file
+  still applies. Settings edits keep the file's comments and line endings.
+- **Find and replace** follow VS Code: regex templates read `$1px` as group 1 then "px",
+  and take `$&`, `\n` and `\t`; `^` and `$` match at every line; Replace works by mouse;
+  Replace All has no cap; ⌘F starts from the word at the cursor; Tab moves between Find and
+  Replace.
+- **Tab on part of one line** replaces it with an indent, as VS Code does; across lines it
+  still indents them.
+- **Undo goes a word at a time** while typing, and keeps at most 10,000 steps or 64 MB.
+- **Auto-closed pairs** follow VS Code's rule: a closer is typed over, and Backspace removes
+  the empty pair, only when Kiled inserted it and the cursor is still inside; a closer that
+  was already in the file stays.
+- **Multiple cursors:** a line copied at one cursor and pasted at several goes to each again;
+  ⌥⌘↑/↓ adds a cursor beside every cursor; ⌘↩, ⇧⌘↩ and whole-line paste act once per line;
+  Delete Line keeps each cursor's column; ⌘D searches on from the newest selection.
+- **⌃A goes to column 1**, as in every macOS text field.
+- **Completion:** a reply that arrives after you've left the word is dropped, and one in the
+  same word narrows to what you typed since; the menu lists at most 200 items; requests give
+  up after 10 s (30 s for formatting); snippets insert as plain text with their placeholders
+  removed.
+- **Recording a shortcut** no longer swallows keys typed in other windows. Escape cancels
+  it, Tab moves on, and a key without ⌘, ⌃, ⌥ or fn that types a character (a letter, Space)
+  is refused.
+- **Settings works from the keyboard**: Tab and ⇧Tab move through every control with a focus
+  ring, and Space or Enter presses it. Text fields undo and redo by word, select a word on
+  double-click, and take the Edit menu's Undo, Redo, Cut, Copy, Paste and Select All.
+- **Right-click menus work from the keyboard**: ↑↓ move, Enter runs. ⌃-click opens them on
+  tabs and in the explorer.
+- **Drags select past the editor's edge**, scrolling as they go.
+- **Go to File** ranks large folders in the background, so typing stays smooth.
+- **Back and Forward** land on the same code after edits above it.
+- **Coming back to Kiled** checks open files and the explorer for changes in the background,
+  so it doesn't stall on a slow disk.
+- **Updates are checked again before they install**, and a failed check offers
+  **Try Again**. Downloads are HTTPS only, from this repository only.
+- **Muted text and comments** are easier to read: they meet WCAG AA contrast in every theme.
+- The app now carries its third-party license notices
+  (`Kiled.app/Contents/Resources/THIRD-PARTY-LICENSES.html`).
+
 ## 0.0.14 — 2026-11-30
 
 - **A new icon**, in the grain construction of Kil's and Tap's: three code lines and the I-beam

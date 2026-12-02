@@ -61,12 +61,13 @@ and 28 MB.</sub>
 - **Multiple cursors** with ⌘D, ⇧⌘L, ⌥⌘↑/↓ and ⌥-click. Every edit, copy and paste happens at
   each cursor.
 - **Syntax highlighting** for Rust, TypeScript, TSX, JavaScript, JSX, JSON, YAML and TOML,
-  incremental as you type and only for what is on screen. Other files open as plain text.
+  incremental as you type and only for what is on screen. Other files open as plain text, and
+  a minified file (a line over 20,000 characters) opens without highlighting, so it stays fast.
 - **Language servers**: problems underlined as you type, completion, hover, go to definition
   (⌘-click or F12), Format Document. Kiled uses rust-analyzer, TypeScript's own server
-  (TypeScript 7's `tsc --lsp`, the project's install first), vscode-json-language-server,
-  yaml-language-server and taplo — whichever you have installed — and tells you how to
-  install one it can't find.
+  (TypeScript 7's `tsc --lsp`), vscode-json-language-server, yaml-language-server and
+  taplo — whichever you have installed — tells you how to install one it can't find, and
+  restarts one with **Restart Language Server**.
 - **Find and replace** in the file, with case, whole word and regex; **Go to File** by fuzzy
   name or folder, each result showing its folder as a path (`src/`, `~/code/`) with the
   matched chars lit in it, the files you opened lately first, or any file on the Mac by
@@ -80,16 +81,18 @@ and 28 MB.</sub>
   the File menu and the palette. Right-clicking a tab, an explorer entry or the editor
   opens its menu: closing tabs, copying paths, revealing in Finder, creating, renaming
   and trashing entries, and Cut, Copy, Paste and Select All.
-- **Nothing unsaved is lost.** Closing a tab, opening another folder and quitting ask first.
-  A file changed on disk reloads if you hadn't touched it, and saving over someone else's
-  change asks, offering to reload instead. **Revert File** puts a file back as it is on disk,
-  and Undo brings your edits back. Saves are atomic and keep permissions, ACLs, extended attributes,
-  symlinks and line endings; read-only files are refused, and binary files are never
-  opened as text.
+- **Nothing unsaved is lost.** Closing a tab, opening another folder and quitting — from the
+  Dock or by logging out too — ask first. A file changed on disk reloads if you hadn't touched
+  it, saving over someone else's change asks, offering to reload instead, and a file deleted on
+  disk keeps its tab, marked "(deleted)", until you save or close it. **Revert File** puts a
+  file back as it is on disk, and Undo brings your edits back. Saves are atomic and keep
+  permissions, ACLs, extended attributes, symlinks and line endings; read-only files are
+  refused, a symlink pointed elsewhere since you opened it is never written through, and binary
+  files are never opened as text.
 - **Comes back** with the folder, the tabs, their cursors and the window where you left them.
 - **Updates itself, quietly.** Kiled checks for a new release at launch and every six hours,
   downloads it in the background, checks its checksum, Developer ID signature and Apple
-  notarization, and installs it when you quit.
+  notarization, and installs it when you quit, checking it once more first.
 - **Fast, and idle means idle**: 0.00% CPU at rest, a keystroke in 0.28 ms even in a
   50,000-line file, first frame in ~126 ms ([measured](DESIGN.md#54-budgets-measured) on an
   M4 Pro).
@@ -102,9 +105,9 @@ Download [`Kiled-arm64.dmg`](https://raw.githubusercontent.com/timwuhaotian/kile
 open it, and drag **Kiled** to **Applications**. The app is signed with a Developer ID and
 notarized by Apple. From then on it keeps itself up to date: a new release is installed when
 you quit Kiled, and **Kiled ▸ Check for Updates…** checks right away, in a small window that
-shows the download and offers **Restart Now** or **Later**; once a release is ready, the menu
-item reads **Restart to Update** (turn automatic updates off in **Settings ▸ Updates**).
-`releases/` also holds the DMG's `.sha256`:
+shows the download and offers **Restart Now** or **Later** (or **Try Again** if the check
+failed); once a release is ready, the menu item reads **Restart to Update** (turn automatic
+updates off in **Settings ▸ Updates**). `releases/` also holds the DMG's `.sha256`:
 
 ```sh
 shasum -a 256 -c Kiled-arm64.dmg.sha256
@@ -112,8 +115,10 @@ shasum -a 256 -c Kiled-arm64.dmg.sha256
 
 ### Language servers
 
-Kiled finds servers where your shell would (it asks your login shell for its `PATH`) and in a
-project's own `node_modules`. Install the ones for the languages you use:
+Kiled finds servers where your shell would (it asks your login shell for its `PATH`), or runs
+the command you give in `[servers]`. Only when one isn't on your `PATH` does it look in the open
+folder's own `node_modules/.bin`, and never for a file opened outside a folder. Install the
+ones for the languages you use:
 
 | Language | Server | Install |
 |---|---|---|
@@ -151,8 +156,8 @@ ditto target/release/Kiled.app /Applications/Kiled.app
 
 Releases are built, signed and notarized locally and committed under `releases/`; CI only
 checks pull requests and `main`. [`RELEASING.md`](RELEASING.md) has the steps; the build itself
-is `scripts/release.sh` → `releases/Kiled-arm64.dmg` + `.sha256` + `latest.toml`, which
-installed copies read to find the update.
+is `scripts/release.sh` → `releases/Kiled-arm64.dmg` + `.sha256` + `manifest.toml` and
+`latest.toml`, which installed copies read to find the update.
 
 ## Using Kiled
 
@@ -170,7 +175,7 @@ Finder's **Open With**, or from a terminal with `open -a Kiled .`.
 | `⌃Space` / `⌘K ⌘I` / `⇧⌥F` | Suggest / hover / format document |
 | `F8` / `⇧F8` | Next / previous problem |
 | `⌘N` / `⌘S` / `⇧⌘S` / `⌥⌘S` | New file / save / save as / save all |
-| `⌘W` / `⌘K ⌘W` / `⌘K U` / `⇧⌘T` | Close / close all / close saved / reopen closed editor |
+| `⌘W` / `⌘K ⌘W` / `⌘K U` / `⇧⌘T` | Close (the window, with no tabs) / close all / close saved / reopen closed editor |
 | In the explorer: `F2` / `⌘⌫` | Rename / move to Trash |
 | `⌃⇥`, `⌥⌘→` / `⌃1`…`⌃9` | Next editor / editor by position |
 | `⌘B` / `⇧⌘E` | Toggle sidebar / show explorer |
@@ -182,8 +187,10 @@ The full list is in **Settings ▸ Keyboard** and the Command Palette, and in
 
 **Rebinding is in the app**, as in Kil. **Settings ▸ Keyboard** lists every command and its
 keys. Click a shortcut, press the new one, and it is saved and applied at once — the old keys
-stop working, a key another command already has is refused by name, and **Reset** brings the
-default back.
+stop working, a key another command already has is refused by name, a key that just types
+(`a`, Space) needs ⌘, ⌃, ⌥ or fn, Escape cancels, and **Reset** brings the default back. The
+whole Settings window works from the keyboard: Tab moves between controls, Space or Enter
+presses one.
 
 **`~/.config/kiled/keymap.toml`** overrides any default, two-stroke keys included, and is what
 the recorder writes. **⌘K ⌘S** opens it in Kiled, creating a commented template the first
@@ -212,6 +219,9 @@ auto_update = true         # check, download and install updates when Kiled quit
 rust-analyzer = ["/opt/homebrew/bin/rust-analyzer"]
 taplo = []
 ```
+
+A key Kiled doesn't know is named in a notice and skipped; the rest of the file still
+applies.
 
 **`~/Library/Application Support/kiled/session.toml`** holds what the next launch reopens.
 
@@ -279,10 +289,10 @@ completion, hover, go to definition and formatting built in rather than added th
 packages.
 
 **Which language servers does Kiled support?**
-rust-analyzer (Rust), TypeScript 7's own server (TypeScript/JavaScript, the project's install
-first), vscode-json-language-server (JSON), yaml-language-server (YAML) and taplo (TOML) —
-whichever you have installed. You get problems underlined as you type, completion, hover, go
-to definition and Format Document; a missing server shows how to install it.
+rust-analyzer (Rust), TypeScript 7's own server (TypeScript/JavaScript),
+vscode-json-language-server (JSON), yaml-language-server (YAML) and taplo (TOML) — whichever
+you have installed. You get problems underlined as you type, completion, hover, go to
+definition and Format Document; a missing server shows how to install it.
 
 **Does Kiled use VS Code keybindings?**
 Yes. ⌘P, ⇧⌘P, ⌘D, ⌥↑↓, ⌘/, F12, F8, ⇧⌥F and the rest are the defaults, and every command can
@@ -297,4 +307,7 @@ Yes. Kiled is MIT-licensed; GPUI is Apache-2.0, tree-sitter and its grammars MIT
 
 ## License
 
-[MIT](LICENSE). GPUI is Apache-2.0; tree-sitter and its grammars are MIT.
+[MIT](LICENSE). GPUI is Apache-2.0; tree-sitter and its grammars are MIT. The notices of every
+crate Kiled is built from ship in the app
+(`Kiled.app/Contents/Resources/THIRD-PARTY-LICENSES.html`) and are in
+[`packaging/THIRD-PARTY-LICENSES.html`](packaging/THIRD-PARTY-LICENSES.html).
