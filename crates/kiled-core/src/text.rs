@@ -83,18 +83,56 @@ impl Indent {
 /// when most of its breaks were, else LF.
 #[must_use]
 pub fn normalize(text: &str) -> (String, LineEnding) {
+    let normalized = normalize_reporting(text);
+    (normalized.text, normalized.ending)
+}
+
+/// What [`normalize_reporting`] made of a file's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Normalized {
+    /// The text with `\n` breaks only.
+    pub text: String,
+    /// The line ending to save it with.
+    pub ending: LineEnding,
+    /// The breaks weren't all one kind (CRLF and LF both), or there was a lone `\r`: saving
+    /// writes them all as `ending`, so the file changes in more places than were edited.
+    pub mixed: bool,
+}
+
+/// [`normalize`], also saying whether the file's line breaks were mixed.
+#[must_use]
+pub fn normalize_reporting(text: &str) -> Normalized {
     if !text.contains('\r') {
-        return (text.to_owned(), LineEnding::Lf);
+        return Normalized {
+            text: text.to_owned(),
+            ending: LineEnding::Lf,
+            mixed: false,
+        };
     }
     let crlf = text.matches("\r\n").count();
     let lf = text.matches('\n').count() - crlf;
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lone_cr = text.matches('\r').count() - crlf;
     let ending = if crlf > lf {
         LineEnding::Crlf
     } else {
         LineEnding::Lf
     };
-    (normalized, ending)
+    Normalized {
+        text: normalize_breaks(text),
+        ending,
+        mixed: lone_cr > 0 || (crlf > 0 && lf > 0),
+    }
+}
+
+/// `text` with every `\r\n` and lone `\r` as `\n`: how text from outside (a paste, a
+/// language server's edit, a file) enters a document, which holds `\n` only.
+#[must_use]
+pub fn normalize_breaks(text: &str) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.to_owned()
+    }
 }
 
 /// The indentation most of `text`'s indented lines use, else `fallback`. Spaces count by the
@@ -241,6 +279,15 @@ mod tests {
     #[test]
     fn normalize_should_turn_a_lone_cr_into_a_line_break() {
         assert_eq!(normalize("a\rb").0, "a\nb");
+    }
+
+    #[test]
+    fn normalize_should_flag_lone_cr() {
+        assert_eq!(
+            ["a\rb", "a\r\nb\nc", "a\r\nb\r\n", "a\nb\n", "a\r\r\nb"]
+                .map(|text| normalize_reporting(text).mixed),
+            [true, true, false, false, true]
+        );
     }
 
     #[test]

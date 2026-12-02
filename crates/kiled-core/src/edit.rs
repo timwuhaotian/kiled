@@ -83,24 +83,70 @@ pub fn coalesce(mut changes: Vec<Change>) -> Vec<Change> {
 /// range goes to the replacement's start (`Before`) or end (`After`).
 #[must_use]
 pub fn map(changes: &[Change], offset: usize, bias: Bias) -> usize {
-    let mut shift: isize = 0;
-    for change in changes {
-        if offset < change.range.start
-            || (offset == change.range.start && bias == Bias::Before && change.range.is_empty())
-        {
-            break;
+    Mapper::new(changes, bias).map(offset)
+}
+
+/// [`map`] for many offsets in one pass over `changes`: sorted offsets cost O(changes +
+/// offsets) instead of O(changes × offsets), which matters with a thousand cursors. Offsets
+/// out of order are still right, only slower.
+#[must_use]
+pub fn map_sorted(changes: &[Change], offsets: &[usize], bias: Bias) -> Vec<usize> {
+    let mut mapper = Mapper::new(changes, bias);
+    offsets.iter().map(|&offset| mapper.map(offset)).collect()
+}
+
+/// A walk through `changes` that remembers how far it got, so the next, larger offset
+/// carries on from there. Both tests below only ever turn from true to false as the offset
+/// grows (for one bias), which is what makes resuming sound.
+struct Mapper<'a> {
+    changes: &'a [Change],
+    bias: Bias,
+    /// The first change not yet passed.
+    next: usize,
+    /// How much the changes passed grow the text.
+    shift: isize,
+    last: usize,
+}
+
+impl<'a> Mapper<'a> {
+    fn new(changes: &'a [Change], bias: Bias) -> Self {
+        Self {
+            changes,
+            bias,
+            next: 0,
+            shift: 0,
+            last: 0,
         }
-        if offset < change.range.end || (offset == change.range.end && change.range.is_empty()) {
-            let start = change.range.start.saturating_add_signed(shift);
-            return match bias {
-                Bias::Before => start,
-                Bias::After => start + len_chars(&change.text),
-            };
-        }
-        // At or after the end of a replaced range: right after its replacement.
-        shift += change.delta();
     }
-    offset.saturating_add_signed(shift)
+
+    fn map(&mut self, offset: usize) -> usize {
+        if offset < self.last {
+            self.next = 0;
+            self.shift = 0;
+        }
+        self.last = offset;
+        while let Some(change) = self.changes.get(self.next) {
+            if offset < change.range.start
+                || (offset == change.range.start
+                    && self.bias == Bias::Before
+                    && change.range.is_empty())
+            {
+                break;
+            }
+            if offset < change.range.end || (offset == change.range.end && change.range.is_empty())
+            {
+                let start = change.range.start.saturating_add_signed(self.shift);
+                return match self.bias {
+                    Bias::Before => start,
+                    Bias::After => start + len_chars(&change.text),
+                };
+            }
+            // At or after the end of a replaced range: right after its replacement.
+            self.shift += change.delta();
+            self.next += 1;
+        }
+        offset.saturating_add_signed(self.shift)
+    }
 }
 
 /// Where each change's replacement starts in the text after all of them.
@@ -120,6 +166,28 @@ pub fn new_starts(changes: &[Change]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The straightforward per-offset walk `map_sorted` must agree with.
+    fn reference_map(changes: &[Change], offset: usize, bias: Bias) -> usize {
+        let mut shift: isize = 0;
+        for change in changes {
+            if offset < change.range.start
+                || (offset == change.range.start && bias == Bias::Before && change.range.is_empty())
+            {
+                break;
+            }
+            if offset < change.range.end || (offset == change.range.end && change.range.is_empty())
+            {
+                let start = change.range.start.saturating_add_signed(shift);
+                return match bias {
+                    Bias::Before => start,
+                    Bias::After => start + len_chars(&change.text),
+                };
+            }
+            shift += change.delta();
+        }
+        offset.saturating_add_signed(shift)
+    }
 
     #[test]
     fn map_should_shift_offsets_after_a_change() {
@@ -156,6 +224,49 @@ mod tests {
                 map(&changes, 8, Bias::Before)
             ),
             (2, 3, 3, 5)
+        );
+    }
+
+    #[test]
+    fn map_many_should_equal_map_each() {
+        // A small xorshift: deterministic, so a failure reproduces.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % bound as u64).unwrap_or(0)
+        };
+        for _ in 0..500 {
+            let changes = coalesce(
+                (0..next(8))
+                    .map(|_| {
+                        let start = next(40);
+                        Change {
+                            range: start..start + next(4),
+                            text: "x".repeat(next(4)),
+                        }
+                    })
+                    .collect(),
+            );
+            let mut offsets: Vec<usize> = (0..next(30)).map(|_| next(50)).collect();
+            offsets.sort_unstable();
+            for bias in [Bias::Before, Bias::After] {
+                let each: Vec<usize> = offsets
+                    .iter()
+                    .map(|&offset| reference_map(&changes, offset, bias))
+                    .collect();
+                assert_eq!(map_sorted(&changes, &offsets, bias), each, "{changes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn map_sorted_should_handle_offsets_out_of_order() {
+        let changes = [Change::insert(2, "abc"), Change::delete(5..7)];
+        assert_eq!(
+            map_sorted(&changes, &[9, 0, 6, 2], Bias::After),
+            vec![10, 0, 8, 5]
         );
     }
 

@@ -5,6 +5,7 @@
 //! server can't disagree about what the text is.
 
 use std::{
+    collections::VecDeque,
     ops::Range,
     time::{Duration, Instant},
 };
@@ -25,6 +26,14 @@ pub const SYNTAX_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Typing (or deleting) this soon after the last, without moving the cursor, undoes as one.
 const COALESCE_WITHIN: Duration = Duration::from_millis(1500);
+
+/// Undo keeps at most this many steps, dropping the oldest: a long session can't grow it
+/// without bound.
+const UNDO_ENTRIES: usize = 10_000;
+
+/// Undo keeps at most this much changed text (bytes, both directions), dropping the oldest
+/// steps; the newest is kept whatever its size.
+const UNDO_BYTES: usize = 64 * 1024 * 1024;
 
 /// What an edit was, for grouping undo steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,10 +136,28 @@ struct Step {
     inverse: Vec<Change>,
 }
 
+impl Step {
+    /// The text it holds, for the undo size cap.
+    fn bytes(&self) -> usize {
+        self.forward
+            .iter()
+            .chain(&self.inverse)
+            .map(|change| change.text.len())
+            .sum()
+    }
+}
+
+/// How the file is saved: its line ending, and whether it has a BOM.
+type Format = (LineEnding, bool);
+
 /// One undo step: the changes, and the selections on either side of them.
 #[derive(Debug)]
 struct Entry {
     steps: Vec<Step>,
+    /// What its steps hold, for the undo size cap.
+    bytes: usize,
+    /// A reload's file format before and after it, which undo and redo put back.
+    formats: Option<[Format; 2]>,
     before: Selections,
     after: Selections,
     kind: EditKind,
@@ -149,7 +176,9 @@ pub struct Document {
     indent: Indent,
     language: Option<&'static Language>,
     syntax: Option<Syntax>,
-    undo: Vec<Entry>,
+    undo: VecDeque<Entry>,
+    /// What the undo entries hold, kept under [`UNDO_BYTES`].
+    undo_bytes: usize,
     redo: Vec<Entry>,
     /// Which state of the text this is: each edit makes a new one, undo and redo go back to
     /// theirs. The document is dirty while it differs from the saved one.
@@ -161,6 +190,8 @@ pub struct Document {
     /// IME preedit: in the text, but in neither the undo history nor the server's log until
     /// it is committed.
     marked: Option<Range<usize>>,
+    /// The file's line breaks were mixed or had a lone `\r` when last read.
+    mixed: bool,
 }
 
 impl Document {
@@ -169,7 +200,11 @@ impl Document {
     #[must_use]
     pub fn new(text: &str, language: Option<&'static Language>, fallback: Indent) -> Self {
         let (text, bom) = strip_bom(text);
-        let (text, line_ending) = text::normalize(text);
+        let text::Normalized {
+            text,
+            ending: line_ending,
+            mixed,
+        } = text::normalize_reporting(text);
         let rope = Rope::from(text);
         let indent = text::detect_indent(&rope.slice(..), fallback);
         let mut this = Self {
@@ -180,7 +215,8 @@ impl Document {
             indent,
             language: None,
             syntax: None,
-            undo: Vec::new(),
+            undo: VecDeque::new(),
+            undo_bytes: 0,
             redo: Vec::new(),
             revision: 0,
             saved: 0,
@@ -188,6 +224,7 @@ impl Document {
             lsp_log: Vec::new(),
             diagnostics: Vec::new(),
             marked: None,
+            mixed,
         };
         this.set_language(language);
         this
@@ -236,6 +273,13 @@ impl Document {
     #[must_use]
     pub fn line_ending(&self) -> LineEnding {
         self.line_ending
+    }
+
+    /// The file's line breaks were mixed (CRLF and LF), or it had a lone `\r`, when it was
+    /// last read: they are all saved as [`Self::line_ending`] now.
+    #[must_use]
+    pub fn had_mixed_endings(&self) -> bool {
+        self.mixed
     }
 
     /// How it indents.
@@ -293,6 +337,13 @@ impl Document {
         self.revision != self.saved
     }
 
+    /// Whether a reply asked for at `revision` still fits the text: nothing has changed since,
+    /// and no preedit is in the text, which the server doesn't know about.
+    #[must_use]
+    pub fn is_current(&self, revision: u64) -> bool {
+        self.revision == revision && self.marked.is_none()
+    }
+
     /// The text as it is now was saved.
     pub fn mark_saved(&mut self) {
         self.saved = self.revision;
@@ -317,10 +368,32 @@ impl Document {
         kind: EditKind,
         place: impl FnOnce(&[Change], &Selections) -> Selections,
     ) -> bool {
-        let changes = edit::coalesce(changes);
+        // The text holds `\n` only; a `\r` from a paste, a formatter or a completion would
+        // save as `\r\r\n` in a CRLF file.
+        let changes = edit::coalesce(
+            changes
+                .into_iter()
+                .map(|change| Change {
+                    text: text::normalize_breaks(&change.text),
+                    ..change
+                })
+                .collect(),
+        );
         if changes.is_empty() {
             return false;
         }
+        // Undo goes a word at a time: typing a word after whitespace starts a new step, the
+        // way VS Code does, so "foo bar" undoes to "foo ".
+        let starts_word = kind == EditKind::Typing
+            && changes.first().is_some_and(|change| {
+                change
+                    .text
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| !ch.is_whitespace())
+                    && change.range.start > 0
+                    && self.rope.char(change.range.start - 1).is_whitespace()
+            });
         let before = self.selections.clone();
         let after = place(&changes, &before);
         let inverse = self.apply(&changes, true);
@@ -334,6 +407,7 @@ impl Document {
             before,
             after,
             kind,
+            starts_word,
         );
         true
     }
@@ -369,36 +443,54 @@ impl Document {
         if let Some(syntax) = &mut self.syntax {
             syntax.reparse(&self.rope);
         }
-        for diagnostic in &mut self.diagnostics {
-            let start = edit::map(changes, diagnostic.range.start, Bias::After);
-            let end = edit::map(changes, diagnostic.range.end, Bias::Before).max(start);
-            diagnostic.range = start..end;
+        if !self.diagnostics.is_empty() {
+            // Starts are sorted, so they map in one pass; ends mostly are.
+            let starts: Vec<usize> = self.diagnostics.iter().map(|d| d.range.start).collect();
+            let ends: Vec<usize> = self.diagnostics.iter().map(|d| d.range.end).collect();
+            let starts = edit::map_sorted(changes, &starts, Bias::After);
+            let ends = edit::map_sorted(changes, &ends, Bias::Before);
+            for ((diagnostic, start), end) in self.diagnostics.iter_mut().zip(starts).zip(ends) {
+                diagnostic.range = start..end.max(start);
+            }
         }
         inverse
     }
 
-    fn record(&mut self, step: Step, before: Selections, after: Selections, kind: EditKind) {
+    fn record(
+        &mut self,
+        step: Step,
+        before: Selections,
+        after: Selections,
+        kind: EditKind,
+        starts_word: bool,
+    ) {
         let now = Instant::now();
         self.redo.clear();
         let revision = self.next_revision;
         self.next_revision += 1;
         let at_saved = self.revision == self.saved;
-        match self.undo.last_mut() {
+        let bytes = step.bytes();
+        self.undo_bytes += bytes;
+        match self.undo.back_mut() {
             Some(last)
                 if kind != EditKind::Other
                     && last.kind == kind
                     && last.after == before
                     && last.revision_after == self.revision
                     && !at_saved
+                    && !starts_word
                     && now.duration_since(last.at) < COALESCE_WITHIN =>
             {
                 last.steps.push(step);
+                last.bytes += bytes;
                 last.after = after;
                 last.at = now;
                 last.revision_after = revision;
             }
-            _ => self.undo.push(Entry {
+            _ => self.undo.push_back(Entry {
                 steps: vec![step],
+                bytes,
+                formats: None,
                 before,
                 after,
                 kind,
@@ -408,16 +500,33 @@ impl Document {
             }),
         }
         self.revision = revision;
+        self.trim_undo(UNDO_ENTRIES, UNDO_BYTES);
+    }
+
+    /// Drops the oldest undo steps until at most `entries` hold at most `bytes`, keeping the
+    /// newest. If a dropped step led away from the saved text, that text can't come back,
+    /// so the document stays dirty, as it should.
+    fn trim_undo(&mut self, entries: usize, bytes: usize) {
+        while self.undo.len() > 1 && (self.undo.len() > entries || self.undo_bytes > bytes) {
+            if let Some(entry) = self.undo.pop_front() {
+                self.undo_bytes -= entry.bytes;
+            }
+        }
     }
 
     /// Undoes the last step. Returns whether there was one.
     pub fn undo(&mut self) -> bool {
         self.commit_marked();
-        let Some(entry) = self.undo.pop() else {
+        let Some(entry) = self.undo.pop_back() else {
             return false;
         };
+        self.undo_bytes -= entry.bytes;
         for step in entry.steps.iter().rev() {
             self.apply(&step.inverse, true);
+        }
+        if let Some([(line_ending, bom), _]) = entry.formats {
+            self.line_ending = line_ending;
+            self.bom = bom;
         }
         self.set_selections(entry.before.clone());
         self.revision = entry.revision_before;
@@ -434,40 +543,79 @@ impl Document {
         for step in &entry.steps {
             self.apply(&step.forward, true);
         }
+        if let Some([_, (line_ending, bom)]) = entry.formats {
+            self.line_ending = line_ending;
+            self.bom = bom;
+        }
         self.set_selections(entry.after.clone());
         self.revision = entry.revision_after;
         // Typing after a redo starts a step of its own.
         entry.kind = EditKind::Other;
-        self.undo.push(entry);
+        self.undo_bytes += entry.bytes;
+        self.undo.push_back(entry);
+        self.trim_undo(UNDO_ENTRIES, UNDO_BYTES);
         true
     }
 
     /// Replaces the whole text with `text` from disk, as one undoable step, and marks it
-    /// saved. Selections stay where they were, as far as the new text reaches.
+    /// saved. Selections stay where they were, as far as the new text reaches. The step holds
+    /// only what differs (the text between the common start and end), and the file's line
+    /// ending and BOM, so undo saves the old text as it was.
     pub fn reload(&mut self, text: &str) {
         self.commit_marked();
         let (text, bom) = strip_bom(text);
-        let (text, line_ending) = text::normalize(text);
+        let text::Normalized {
+            text,
+            ending: line_ending,
+            mixed,
+        } = text::normalize_reporting(text);
+        let format_before = (self.line_ending, self.bom);
         if self.rope != text.as_str() {
-            let all = 0..self.rope.len_chars();
             let len = len_chars(&text);
-            self.transact_now(
-                vec![Change { range: all, text }],
-                EditKind::Other,
-                |_, before| {
-                    let mut after = before.clone();
-                    after.map(|selection| Selection {
-                        anchor: selection.anchor.min(len),
-                        head: selection.head.min(len),
-                        ..*selection
-                    });
-                    after
-                },
-            );
+            let change = self.diff(&text, len);
+            let recorded = self.transact_now(vec![change], EditKind::Other, |_, before| {
+                let mut after = before.clone();
+                after.map(|selection| Selection {
+                    anchor: selection.anchor.min(len),
+                    head: selection.head.min(len),
+                    ..*selection
+                });
+                after
+            });
+            if recorded && let Some(entry) = self.undo.back_mut() {
+                entry.formats = Some([format_before, (line_ending, bom)]);
+            }
         }
         self.line_ending = line_ending;
         self.bom = bom;
+        self.mixed = mixed;
         self.mark_saved();
+    }
+
+    /// The one change that turns the text into `text` (`len` chars): what lies between the
+    /// start and the end the two have in common.
+    fn diff(&self, text: &str, len: usize) -> Change {
+        let old_len = self.rope.len_chars();
+        let prefix = self
+            .rope
+            .chars()
+            .zip(text.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut old_back = self.rope.chars_at(old_len);
+        let suffix = std::iter::from_fn(|| old_back.prev())
+            .zip(text.chars().rev())
+            .take((old_len - prefix).min(len - prefix))
+            .take_while(|(a, b)| a == b)
+            .count();
+        Change {
+            range: prefix..old_len - suffix,
+            text: text
+                .chars()
+                .skip(prefix)
+                .take(len - prefix - suffix)
+                .collect(),
+        }
     }
 
     /// The text as the language server knows it: without the IME's preedit.
@@ -478,6 +626,41 @@ impl Document {
             rope.remove(marked.clone());
         }
         rope
+    }
+
+    /// `offset` in the text as a position in the server's text, which lacks the preedit:
+    /// offsets past it shift back, offsets inside it go to its start.
+    #[must_use]
+    pub fn to_server(&self, offset: usize) -> Position {
+        let offset = offset.min(self.rope.len_chars());
+        match &self.marked {
+            None => position_of(&self.rope, offset),
+            Some(marked) => {
+                let offset = if offset >= marked.end {
+                    offset - marked.len()
+                } else {
+                    offset.min(marked.start)
+                };
+                position_of(&self.text_for_server(), offset)
+            }
+        }
+    }
+
+    /// The offset in the text of a position in the server's text, which lacks the preedit:
+    /// positions past where it sits skip over it. Clamped as [`offset_of`] clamps.
+    #[must_use]
+    pub fn from_server(&self, position: Position) -> usize {
+        match &self.marked {
+            None => offset_of(&self.rope, position),
+            Some(marked) => {
+                let offset = offset_of(&self.text_for_server(), position);
+                if offset > marked.start {
+                    offset + marked.len()
+                } else {
+                    offset
+                }
+            }
+        }
     }
 
     /// Takes the changes the language server hasn't been sent.
@@ -547,8 +730,9 @@ impl Document {
                 after
             },
         );
-        self.apply(&[Change::insert(at, text)], false);
-        let chars = len_chars(text);
+        let text = text::normalize_breaks(text);
+        self.apply(&[Change::insert(at, text.as_str())], false);
+        let chars = len_chars(&text);
         self.marked = (chars > 0).then(|| at..at + chars);
         let selected = selected.unwrap_or(chars..chars);
         let cursor = Selection {
@@ -895,5 +1079,171 @@ mod tests {
             (gained.text_for_save(), lost.text_for_save()),
             ("\u{feff}b\n".to_owned(), "b\n".to_owned())
         );
+    }
+
+    #[test]
+    fn apply_edits_with_crlf_should_save_single_crlf() {
+        let mut doc = doc("x\r\ny\r\n");
+        doc.set_selections(Selections::single(Selection::cursor(0)));
+        type_at_cursors(&mut doc, "a\r\nb\rc");
+        assert_eq!(
+            (text(&doc), doc.text_for_save()),
+            (
+                "a\nb\ncx\ny\n".to_owned(),
+                "a\r\nb\r\ncx\r\ny\r\n".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn from_server_should_skip_the_preedit() {
+        let mut doc = doc("ab\ncd");
+        doc.set_selections(Selections::single(Selection::cursor(1)));
+        doc.set_marked(None, "zh", None);
+        let at = |line, character| Position { line, character };
+        assert_eq!(
+            (
+                text(&doc),
+                doc.from_server(at(0, 1)),
+                doc.from_server(at(0, 2)),
+                doc.from_server(at(1, 1)),
+                doc.to_server(2),
+                doc.to_server(4),
+                doc.to_server(6),
+            ),
+            ("azhb\ncd".to_owned(), 1, 4, 6, at(0, 1), at(0, 2), at(1, 1))
+        );
+    }
+
+    #[test]
+    fn is_current_should_be_false_while_composing() {
+        let mut doc = doc("ab");
+        doc.set_selections(Selections::single(Selection::cursor(1)));
+        let revision = doc.revision();
+        let before = doc.is_current(revision);
+        doc.set_marked(None, "zh", None);
+        let composing = doc.is_current(revision);
+        doc.commit_marked();
+        assert_eq!(
+            (
+                before,
+                composing,
+                doc.is_current(revision),
+                doc.is_current(doc.revision())
+            ),
+            (true, false, false, true)
+        );
+    }
+
+    #[test]
+    fn typing_should_undo_one_word_at_a_time() {
+        let mut doc = doc("");
+        for ch in "foo bar".chars() {
+            type_at_cursors(&mut doc, &ch.to_string());
+        }
+        doc.undo();
+        let once = text(&doc);
+        doc.undo();
+        assert_eq!((once, text(&doc)), ("foo ".to_owned(), String::new()));
+    }
+
+    #[test]
+    fn undo_should_drop_the_oldest_steps_past_the_cap() {
+        let mut doc = doc("");
+        for ch in ["a", "b", "c"] {
+            doc.transact(
+                vec![Change::insert(doc.rope().len_chars(), ch)],
+                EditKind::Other,
+                |_, before| before.clone(),
+            );
+        }
+        doc.trim_undo(2, usize::MAX);
+        let kept = (doc.undo(), doc.undo(), doc.undo());
+        assert_eq!((kept, text(&doc)), ((true, true, false), "a".to_owned()));
+    }
+
+    #[test]
+    fn undo_should_drop_the_oldest_steps_past_the_size_cap_but_keep_the_newest() {
+        let mut doc = doc("");
+        for chunk in ["aaaa", "bbbb"] {
+            doc.transact(
+                vec![Change::insert(doc.rope().len_chars(), chunk)],
+                EditKind::Other,
+                |_, before| before.clone(),
+            );
+        }
+        doc.trim_undo(usize::MAX, 1);
+        let kept = (doc.undo(), doc.undo());
+        assert_eq!(
+            (kept, text(&doc), doc.undo_bytes),
+            ((true, false), "aaaa".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn dropping_the_saved_state_from_undo_should_leave_the_doc_dirty() {
+        let mut doc = doc("x");
+        type_at_cursors(&mut doc, "a");
+        doc.set_selections(Selections::single(Selection::cursor(0)));
+        type_at_cursors(&mut doc, "b");
+        doc.trim_undo(1, usize::MAX);
+        while doc.undo() {}
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn reload_should_store_minimal_diff() {
+        let mut doc = doc("one\ntwo\nthree\n");
+        doc.reload("one\n2\nthree\n");
+        let entry = doc.undo.back().map(|entry| &entry.steps[0].forward);
+        assert_eq!(
+            entry,
+            Some(&vec![Change {
+                range: 4..7,
+                text: "2".into()
+            }])
+        );
+    }
+
+    #[test]
+    fn reload_diff_should_handle_repeats_and_shrinking() {
+        for (old, new) in [
+            ("aaa", "aa"),
+            ("aa", "aaa"),
+            ("abc", ""),
+            ("", "abc"),
+            ("ab中", "a中"),
+        ] {
+            let mut doc = doc(old);
+            doc.reload(new);
+            let reloaded = text(&doc);
+            doc.undo();
+            assert_eq!((reloaded.as_str(), text(&doc).as_str()), (new, old));
+        }
+    }
+
+    #[test]
+    fn undo_reload_should_restore_line_ending() {
+        let mut doc = doc("old\n");
+        doc.reload("\u{feff}new\r\n");
+        doc.undo();
+        let undone = (doc.line_ending(), doc.text_for_save());
+        doc.redo();
+        assert_eq!(
+            (undone, doc.line_ending(), doc.text_for_save()),
+            (
+                (LineEnding::Lf, "old\n".to_owned()),
+                LineEnding::Crlf,
+                "\u{feff}new\r\n".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn had_mixed_endings_should_follow_the_file() {
+        let mut doc = doc("a\r\nb\nc");
+        let opened = doc.had_mixed_endings();
+        doc.reload("a\nb\n");
+        assert_eq!((opened, doc.had_mixed_endings()), (true, false));
     }
 }
