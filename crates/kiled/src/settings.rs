@@ -1,13 +1,9 @@
 //! `~/.config/kiled/config.toml` (DESIGN.md §9).
 
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
 
 use gpui::{Global, Pixels, SharedString, px};
-use kiled_core::text::Indent;
+use kiled_core::{files, text::Indent};
 use serde::Deserialize;
 use toml_edit::{Decor, DocumentMut, Item, Table};
 
@@ -147,29 +143,8 @@ impl Settings {
     }
 }
 
-/// `path` with `$HOME` written as `~`, for showing.
-pub fn abbreviate_home(path: &Path) -> String {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    match home
-        .as_deref()
-        .and_then(|home| path.strip_prefix(home).ok())
-    {
-        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
-}
-
-/// A typed path with a leading `~` as `$HOME`.
-pub fn expand_home(text: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    match (home, text.strip_prefix('~')) {
-        (Some(home), Some(rest)) if rest.is_empty() || rest.starts_with('/') => {
-            home.join(rest.trim_start_matches('/'))
-        }
-        _ => PathBuf::from(text),
-    }
-}
+// The home-folder helper lives in core; re-exported for the callers that reach it here.
+pub use kiled_core::files::abbreviate_home;
 
 /// `text` with the top-level `key = value`: an existing assignment's value replaced (its
 /// trailing comment kept), else one added after the other top-level keys, or after the
@@ -359,12 +334,14 @@ pub fn config_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .or_else(|| files::home().map(|home| home.join(".config")))
         .map(|dir| dir.join("kiled"))
 }
 
 #[cfg(test)]
 mod tests {
+    use kiled_core::files::expand_home;
+
     use super::*;
 
     #[test]

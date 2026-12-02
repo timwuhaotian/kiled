@@ -8,7 +8,7 @@ use gpui::{
     UniformListScrollHandle, Window, anchored, deferred, div, point, prelude::*, px, uniform_list,
 };
 use kiled_core::{
-    document::{Document, Position, Severity},
+    document::{Diagnostic, Document, Position, Severity},
     edit::{Change, len_chars},
     fuzzy,
     lsp::protocol::{self, Capabilities, CompletionItem},
@@ -514,10 +514,7 @@ impl Editor {
                 diagnostic.range.start <= offset
                     && offset <= diagnostic.range.end.max(diagnostic.range.start + 1)
             })
-            .map(|diagnostic| match &diagnostic.source {
-                Some(source) => format!("{} ({source})", diagnostic.message),
-                None => diagnostic.message.clone(),
-            })
+            .map(problem_text)
             .collect();
         let range = if word.is_empty() {
             offset..offset + 1
@@ -722,13 +719,9 @@ impl Editor {
             return;
         };
         self.select_and_center(found.range.start..found.range.start, cx);
-        let text = match &found.source {
-            Some(source) => format!("{} ({source})", found.message),
-            None => found.message.clone(),
-        };
         self.hover = Some(Hover {
             range: found.range.start..found.range.end.max(found.range.start + 1),
-            text: text.into(),
+            text: problem_text(&found).into(),
         });
         cx.notify();
     }
@@ -1035,6 +1028,14 @@ fn pulled_still_fit(doc: &Document, revision: u64) -> bool {
     doc.revision() == revision
 }
 
+/// How a problem reads in a hover: its message, then who says it (`unused variable (rustc)`).
+fn problem_text(diagnostic: &Diagnostic) -> String {
+    match &diagnostic.source {
+        Some(source) => format!("{} ({source})", diagnostic.message),
+        None => diagnostic.message.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, Task, TestAppContext, VisualTestContext};
@@ -1046,6 +1047,23 @@ mod tests {
 
     use super::*;
     use crate::editor::tests::editor_with;
+
+    #[test]
+    fn a_problem_should_read_as_its_message_then_its_source() {
+        let problem = |source: Option<&str>| Diagnostic {
+            range: 0..1,
+            severity: Severity::Error,
+            message: "unused variable".into(),
+            source: source.map(Into::into),
+        };
+        assert_eq!(
+            [
+                problem_text(&problem(Some("rustc"))),
+                problem_text(&problem(None))
+            ],
+            ["unused variable (rustc)", "unused variable"]
+        );
+    }
 
     fn item(label: &str, edit: Option<TextEdit>) -> CompletionItem {
         CompletionItem {

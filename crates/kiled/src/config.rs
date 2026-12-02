@@ -27,8 +27,16 @@ pub struct Stamp {
     keymap: Option<SystemTime>,
 }
 
+/// Why there is no config folder: [`config_dir`] has nothing to go on.
+const NO_HOME: &str = "Can't determine the config folder because HOME is not set.";
+
 fn file(name: &str) -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(name))
+}
+
+/// [`file`], with the reason there is none.
+fn existing_path(name: &str) -> Result<PathBuf, String> {
+    file(name).ok_or_else(|| NO_HOME.to_owned())
 }
 
 fn modified(name: &str) -> Option<SystemTime> {
@@ -61,6 +69,16 @@ pub fn keymap_table(cx: &App) -> &[(String, keymap::Command)] {
         LazyLock::new(|| keymap::resolve(None).0);
     cx.try_global::<Applied>()
         .map_or(DEFAULTS.as_slice(), |applied| applied.keymap.as_slice())
+}
+
+/// Installs `keymap` as the shortcuts the last [`apply`] resolved, with no notices, so a test
+/// can see what reads them without writing a `keymap.toml`.
+#[cfg(test)]
+pub fn set_applied_for_test(keymap: Vec<(String, keymap::Command)>, cx: &mut App) {
+    cx.set_global(Applied {
+        keymap,
+        notices: Vec::new(),
+    });
 }
 
 /// Whether `notice` is one of the problems the last [`apply`] reported.
@@ -110,8 +128,7 @@ pub fn read_settings() -> Result<Settings, String> {
 /// # Errors
 /// If the file can't be read or written, or the new value is invalid.
 pub fn write_setting(key: &str, value: &toml::Value) -> Result<Settings, String> {
-    let path =
-        file("config.toml").ok_or("Can't determine the config folder because HOME is not set.")?;
+    let path = existing_path("config.toml")?;
     edit_settings_at(&path, |text| settings::set_key(text, key, value))
         .map_err(|err| format!("Can't update config.toml: {err}"))
 }
@@ -121,8 +138,7 @@ pub fn write_setting(key: &str, value: &toml::Value) -> Result<Settings, String>
 /// # Errors
 /// If the file can't be read or written.
 pub fn unset_setting(key: &str) -> Result<Settings, String> {
-    let path =
-        file("config.toml").ok_or("Can't determine the config folder because HOME is not set.")?;
+    let path = existing_path("config.toml")?;
     edit_settings_at(&path, |text| settings::unset_key(text, key))
         .map_err(|err| format!("Can't update config.toml: {err}"))
 }
@@ -216,8 +232,7 @@ pub fn read_keymap() -> Result<Option<String>, String> {
 /// # Errors
 /// If the file can't be created or written, or the edit would add an invalid binding.
 pub fn update_keymap(edit: impl FnOnce(&str) -> String) -> Result<(), String> {
-    let path =
-        file("keymap.toml").ok_or("Can't determine the config folder because HOME is not set.")?;
+    let path = existing_path("keymap.toml")?;
     update_keymap_at(&path, edit).map_err(|err| format!("Can't update keymap.toml: {err}"))
 }
 
@@ -245,13 +260,34 @@ fn update_keymap_at(path: &Path, edit: impl FnOnce(&str) -> String) -> Result<()
 /// # Errors
 /// If the file can't be written.
 pub fn keymap_file() -> Result<PathBuf, String> {
-    let path =
-        file("keymap.toml").ok_or("Can't determine the config folder because HOME is not set.")?;
+    file_creating("keymap.toml")
+}
+
+/// The path of `name` in the config folder, created first if there is none: `keymap.toml`
+/// as its commented template, anything else empty. For opening a config file to edit.
+///
+/// # Errors
+/// If HOME is not set or the file can't be written.
+pub fn file_creating(name: &str) -> Result<PathBuf, String> {
+    let path = existing_path(name)?;
+    create_at(&path, template(name)).map_err(|err| format!("Can't create {name}: {err}"))?;
+    Ok(path)
+}
+
+/// What a new `name` starts as.
+fn template(name: &str) -> &'static str {
+    if name == "keymap.toml" {
+        keymap::TEMPLATE
+    } else {
+        ""
+    }
+}
+
+/// Writes `text` to `path`, making its folder, unless a file is there already.
+fn create_at(path: &Path, text: &str) -> io::Result<()> {
     path.parent()
         .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|()| write_new(&path, keymap::TEMPLATE))
-        .map_err(|err| format!("Can't create keymap.toml: {err}"))?;
-    Ok(path)
+        .and_then(|()| write_new(path, text))
 }
 
 /// Writes `text` to `path` unless something is there already: checking first and then
@@ -274,7 +310,7 @@ fn write_new(path: &Path, text: &str) -> io::Result<()> {
 /// # Errors
 /// If the folder can't be created.
 pub fn reveal_folder(cx: &App) -> Result<(), String> {
-    let dir = config_dir().ok_or("Can't determine the config folder because HOME is not set.")?;
+    let dir = config_dir().ok_or(NO_HOME)?;
     fs::create_dir_all(&dir)
         .map_err(|err| format!("Can't create config folder {}: {err}", dir.display()))?;
     let mut open = Command::new("/usr/bin/open")
@@ -383,6 +419,34 @@ mod tests {
         write_new(&path, "first").unwrap();
         write_new(&path, "second").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+    }
+
+    #[test]
+    fn create_at_should_write_the_template_once_and_keep_a_file_already_there() {
+        let keymap = scratch("create-at").with_file_name("keymap.toml");
+        let other = keymap.with_file_name("other.toml");
+        create_at(&keymap, template("keymap.toml")).unwrap();
+        create_at(&other, template("other.toml")).unwrap();
+        let empty = fs::read_to_string(&other).unwrap();
+        fs::write(&other, "# mine\n").unwrap();
+        create_at(&other, template("other.toml")).unwrap();
+        assert_eq!(
+            [
+                fs::read_to_string(&keymap).unwrap(),
+                empty,
+                fs::read_to_string(&other).unwrap()
+            ],
+            [keymap::TEMPLATE, "", "# mine\n"]
+        );
+    }
+
+    #[gpui::test]
+    fn keymap_table_should_be_what_was_applied(cx: &mut gpui::TestAppContext) {
+        let applied = vec![("cmd-shift-b".to_owned(), keymap::Command::ToggleSidebar)];
+        cx.update(|cx| {
+            set_applied_for_test(applied.clone(), cx);
+            assert_eq!(keymap_table(cx), applied.as_slice());
+        });
     }
 
     #[test]

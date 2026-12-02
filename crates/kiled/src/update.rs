@@ -16,6 +16,7 @@ use std::{
 };
 
 use gpui::{App, AppContext as _, Global, MenuItem, actions};
+use kiled_core::files;
 use serde::Deserialize;
 
 use crate::{
@@ -217,7 +218,7 @@ fn run_for(program: &str, args: &[&OsStr], deadline: Duration) -> Result<String,
     let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
     let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
     let status = wait_until(&mut child, Instant::now() + deadline).map_err(|err| {
-        let name = Path::new(program).file_name().unwrap_or_default().display();
+        let name = files::display_name(Path::new(program));
         format!("{name}: {err}")
     })?;
     // Both pipes are closed once it has exited (a helper of its own could keep one open, but
@@ -251,7 +252,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, String
 
 fn failure(program: &str, status: ExitStatus, stderr: &[u8]) -> String {
     let stderr = String::from_utf8_lossy(stderr);
-    let name = Path::new(program).file_name().unwrap_or_default().display();
+    let name = files::display_name(Path::new(program));
     let why = stderr.trim();
     match why.strip_prefix(&format!("{name}: ")) {
         // curl writes its own "curl: (56) …"; saying it twice helps nobody.
@@ -699,8 +700,8 @@ fn writable(dir: &Path) -> Result<(), String> {
 
 /// `~/Library/Caches/dev.kil.editor/update`.
 fn cache_dir() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Caches/dev.kil.editor/update"))
+    files::home()
+        .map(|home| home.join("Library/Caches/dev.kil.editor/update"))
         .ok_or_else(|| {
             "Kiled can't store updates because it can't find your home directory. Check that HOME is set, then try again.".to_owned()
         })

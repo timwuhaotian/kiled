@@ -7,6 +7,7 @@ use std::{
 };
 
 use gpui::{Bounds, Pixels, WindowBounds, point, px, size};
+use kiled_core::files;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,10 +155,8 @@ pub struct Store {
 impl Store {
     /// `~/Library/Application Support/kiled/session.toml`.
     pub fn standard() -> Option<Self> {
-        let home = std::env::var_os("HOME")?;
-        Some(Self::at(
-            &PathBuf::from(home).join("Library/Application Support/kiled"),
-        ))
+        let home = files::home()?;
+        Some(Self::at(&home.join("Library/Application Support/kiled")))
     }
 
     pub fn at(dir: &Path) -> Self {
@@ -222,7 +221,7 @@ impl Store {
         if let Some(dir) = self.file.parent() {
             fs::create_dir_all(dir)?;
         }
-        kiled_core::files::save(&self.file, &text).map(|_| ())
+        files::save(&self.file, &text).map(|_| ())
     }
 }
 

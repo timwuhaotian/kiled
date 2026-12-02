@@ -18,11 +18,10 @@ use gpui::{
     KeyBinding, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
     actions, div, prelude::*, px, uniform_list,
 };
-use kiled_core::fuzzy;
+use kiled_core::{files, fuzzy};
 
 use crate::{
     keymap::{self, Command},
-    settings,
     text_field::{FieldEvent, TextField},
     theme::Theme,
 };
@@ -118,7 +117,7 @@ fn prefix_of(query: &str) -> &'static str {
 /// The file a typed path names, canonical as the command line opens it, so a file is open
 /// once however it was reached.
 fn file_at(text: &str) -> Option<PathBuf> {
-    let path = settings::expand_home(text);
+    let path = files::expand_home(text);
     if !path.is_absolute() {
         return None;
     }
@@ -133,7 +132,7 @@ const PATH_LIMIT: usize = 50;
 /// folder as typed, to complete a chosen entry in the same form (`~/.killi`).
 fn path_split(text: &str) -> (PathBuf, String, String) {
     if text == "~" {
-        return (settings::expand_home("~"), String::new(), "~".to_owned());
+        return (files::expand_home("~"), String::new(), "~".to_owned());
     }
     if let Some(at) = text.rfind('/') {
         let typed = &text[..at];
@@ -141,15 +140,15 @@ fn path_split(text: &str) -> (PathBuf, String, String) {
             if text.starts_with('/') {
                 PathBuf::from("/")
             } else {
-                settings::expand_home("~")
+                files::expand_home("~")
             }
         } else {
-            settings::expand_home(typed)
+            files::expand_home(typed)
         };
         (dir, text[at + 1..].to_owned(), typed.to_owned())
     } else {
         let dir = if text.starts_with('~') {
-            settings::expand_home("~")
+            files::expand_home("~")
         } else {
             PathBuf::from("/")
         };
@@ -639,11 +638,8 @@ impl Picker {
     fn rows(&self, mode: Mode) -> Vec<(SharedString, SharedString, Vec<usize>, Vec<usize>)> {
         if mode == Mode::Path {
             if let Some(path) = &self.found {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let folder = path.parent().map(settings::abbreviate_home);
+                let name = files::display_name(path);
+                let folder = path.parent().map(files::abbreviate_home);
                 return vec![(
                     name.into(),
                     folder.unwrap_or_default().into(),
@@ -656,16 +652,13 @@ impl Picker {
                 .iter()
                 .map(|(index, _)| {
                     let (path, marks, _, is_dir) = &self.path_entries[*index];
-                    let mut name = path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                    let mut name = files::display_name(path);
                     if *is_dir {
                         name.push('/');
                     }
                     let folder = path
                         .parent()
-                        .map(settings::abbreviate_home)
+                        .map(files::abbreviate_home)
                         .unwrap_or_default();
                     let folder = if folder.ends_with('/') {
                         folder
@@ -712,7 +705,11 @@ fn split_path(path: &str, positions: &[usize]) -> (String, Vec<usize>, String, V
         .filter_map(|at| at.checked_sub(name_start))
         .collect();
     let folder: Vec<char> = path[..split].chars().collect();
-    let home = std::env::var("HOME").unwrap_or_default();
+    // As `files::abbreviate_home` sees it: a home of `/` is no home to shorten.
+    let home = files::home()
+        .filter(|home| home != Path::new("/"))
+        .map(|home| home.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let home_len = home.chars().count();
     let under_home = !home.is_empty()
         && home_len <= folder.len()
@@ -1304,7 +1301,7 @@ mod tests {
 
     #[test]
     fn a_typed_path_should_split_into_folder_and_name() {
-        let home = settings::expand_home("~");
+        let home = files::expand_home("~");
         assert_eq!(
             [
                 path_split("~/.ki"),
