@@ -5,8 +5,9 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
     time::SystemTime,
 };
 
@@ -21,12 +22,21 @@ const MAX_LINKS: usize = 32;
 /// Bytes of a file's name kept in its temp file's, which must stay under 255.
 const TEMP_NAME_PART: usize = 100;
 
+/// How many temp names are tried before a save gives up.
+const TEMP_TRIES: u32 = 16;
+
+/// How many numbered names the Trash tries before giving up.
+const TRASH_TRIES: u32 = 10_000;
+
 /// Why a file wasn't opened.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     /// Reading failed.
     #[error("{0}")]
     Io(#[from] io::Error),
+    /// A folder, pipe, device or socket: reading one could block or never end.
+    #[error("it isn't a regular file")]
+    NotAFile,
     /// A NUL byte near the start, as git decides.
     #[error("it looks like a binary file")]
     Binary,
@@ -46,6 +56,26 @@ pub struct Stamp {
     pub modified: Option<SystemTime>,
     /// Size in bytes.
     pub len: u64,
+    /// The volume it is on.
+    pub dev: u64,
+    /// Its file number there: another file renamed over it has another.
+    pub ino: u64,
+    /// When its contents or metadata last changed, as seconds and nanoseconds. Unlike the
+    /// modification time no program can set it back (`cp -p`, `rsync -t`, `touch -r`), so
+    /// a same-length change made under the old modification time still shows.
+    pub ctime: (i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
 }
 
 /// The file's stamp now.
@@ -53,43 +83,155 @@ pub struct Stamp {
 /// # Errors
 /// If it can't be read (e.g. it was deleted).
 pub fn stamp(path: &Path) -> io::Result<Stamp> {
-    let meta = fs::metadata(path)?;
-    Ok(Stamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-    })
+    fs::metadata(path).map(|meta| Stamp::of(&meta))
+}
+
+/// How a file on disk compares with what was last read or written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskState {
+    /// As it was.
+    Unchanged,
+    /// Changed by something else, or replaced; also a file found where none was known.
+    Changed,
+    /// Gone: deleted or moved away.
+    Missing,
+}
+
+/// How `path` compares with `stamp`, its stamp when last read or written (`None`: it
+/// never was). A file that can't be looked at for another reason (a folder on the way
+/// made unreadable) counts as unchanged, as nothing can be said about it.
+#[must_use]
+pub fn disk_state(path: &Path, stamp: &Option<Stamp>) -> DiskState {
+    match (self::stamp(path), stamp) {
+        (Ok(now), Some(then)) if now == *then => DiskState::Unchanged,
+        (Ok(_), _) => DiskState::Changed,
+        (Err(err), _)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            DiskState::Missing
+        }
+        (Err(_), _) => DiskState::Unchanged,
+    }
+}
+
+/// A text file as read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    /// Its contents.
+    pub text: String,
+    /// Its stamp, from the same open file the text was read from.
+    pub stamp: Stamp,
+    /// Where the path led through its symlinks when read, to give [`save_file`] so that it
+    /// won't write elsewhere if a link is changed meanwhile.
+    pub target: PathBuf,
 }
 
 /// Reads a text file.
 ///
 /// # Errors
-/// If it can't be read, is too large, looks binary or isn't UTF-8.
+/// If it can't be read, isn't a regular file, is too large, looks binary or isn't UTF-8.
 pub fn load(path: &Path) -> Result<(String, Stamp), LoadError> {
-    let stamped = stamp(path)?;
-    if stamped.len > OPEN_LIMIT {
-        return Err(LoadError::TooLarge(stamped.len >> 20));
+    load_file(path).map(|loaded| (loaded.text, loaded.stamp))
+}
+
+/// Reads a text file, and tells where its symlinks led.
+///
+/// # Errors
+/// As [`load`].
+pub fn load_file(path: &Path) -> Result<Loaded, LoadError> {
+    let target = follow_links(path)?;
+    // Opened once, and everything is asked of that one open file, so a file swapped in
+    // between can't be checked as one and read as another. Without `O_NONBLOCK` opening a
+    // named pipe would wait for a writer; for a regular file it changes nothing.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&target)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(LoadError::NotAFile);
     }
-    let bytes = fs::read(path)?;
+    if meta.len() > OPEN_LIMIT {
+        return Err(LoadError::TooLarge(meta.len() >> 20));
+    }
+    // Taken before reading: a write made while reading then shows as a change later.
+    let stamp = Stamp::of(&meta);
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    // A file growing while read is still cut off at the limit.
+    (&file).take(OPEN_LIMIT + 1).read_to_end(&mut bytes)?;
+    let len = bytes.len() as u64;
+    if len > OPEN_LIMIT {
+        return Err(LoadError::TooLarge(len >> 20));
+    }
     if bytes.iter().take(8000).any(|&byte| byte == 0) {
         return Err(LoadError::Binary);
     }
     let text = String::from_utf8(bytes).map_err(|_| LoadError::NotUtf8)?;
-    Ok((text, stamped))
+    Ok(Loaded {
+        text,
+        stamp,
+        target,
+    })
 }
 
-/// Writes `contents` to `path` and returns its new stamp.
+/// What a save did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    /// The new stamp, from the written file itself. `None` if it couldn't be read after
+    /// the contents were safely written: the save still happened.
+    pub stamp: Option<Stamp>,
+    /// Where the path led through its symlinks: the file written.
+    pub target: PathBuf,
+    /// Something about the file that couldn't be kept, to show.
+    pub warning: Option<String>,
+}
+
+/// Writes `contents` to `path` and returns its new stamp; see [`save_file`].
+///
+/// # Errors
+/// If the file can't be written. The file on disk is then as it was.
+pub fn save(path: &Path, contents: &str) -> io::Result<Stamp> {
+    let saved = save_file(path, contents, None)?;
+    if let Some(warning) = &saved.warning {
+        log::warn!("{}: {warning}", path.display());
+    }
+    match saved.stamp {
+        Some(stamp) => Ok(stamp),
+        None => stamp(&saved.target),
+    }
+}
+
+/// Writes `contents` to `path`.
 ///
 /// The file is replaced whole: written beside it, flushed to disk, then renamed over it, so
 /// a crash or a full disk never leaves it half-written. The new file gets the old one's
 /// permissions, group, ACL and extended attributes, and a symlink is followed, staying a
 /// symlink. Where that can't be done (a hard-linked file, one someone else owns or whose
-/// group we can't give, a folder we can't write) the file is written in place, and put back
-/// as it was if that fails part way. A file we may not write is refused.
+/// group we can't give, a folder we can't write) the file is written in place, its old
+/// contents kept in a recovery copy meanwhile, and put back as it was if that fails part
+/// way. A file we may not write is refused.
+///
+/// `target`, where the path led when the file was read ([`Loaded::target`]): if its
+/// symlinks now lead elsewhere the save is refused rather than writing a file never read.
 ///
 /// # Errors
-/// If the file can't be written. The file on disk is then as it was.
-pub fn save(path: &Path, contents: &str) -> io::Result<Stamp> {
-    let path = follow_links(path)?;
+/// If the file can't be written, or its links changed. The file on disk is then as it was,
+/// unless putting it back failed too: the error then names the recovery copy.
+pub fn save_file(path: &Path, contents: &str, target: Option<&Path>) -> io::Result<Saved> {
+    let resolved = follow_links(path)?;
+    if let Some(target) = target
+        && resolved != target
+    {
+        return Err(io::Error::other(format!(
+            "it now leads to {}, not to {} where it was opened; open it again to save there",
+            resolved.display(),
+            target.display()
+        )));
+    }
+    let path = resolved;
     let existing = match fs::metadata(&path) {
         Ok(meta) => Some(meta),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -112,10 +254,20 @@ pub fn save(path: &Path, contents: &str) -> io::Result<Stamp> {
         }
     }
     let replaceable = existing.as_ref().is_none_or(|meta| meta.nlink() == 1);
-    if !(replaceable && replace(&path, contents, existing.as_ref())?) {
-        overwrite(&path, contents)?;
-    }
-    stamp(&path)
+    let replaced = if replaceable {
+        replace(&path, contents, existing.as_ref())?
+    } else {
+        None
+    };
+    let (stamp, warning) = match replaced {
+        Some(done) => done,
+        None => (overwrite(&path, contents)?, None),
+    };
+    Ok(Saved {
+        stamp,
+        target: path,
+        warning,
+    })
 }
 
 /// Where `path` leads through its symlinks; the last may name a file not made yet.
@@ -142,16 +294,18 @@ fn follow_links(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::from_raw_os_error(libc::ELOOP))
 }
 
-/// Writes beside `path` and renames over it. `Ok(false)`: the new file can't be made the
-/// old one's equal (owner, group, ACL, attributes), or the folder or the old file forbid
-/// it; nothing was changed.
-fn replace(path: &Path, contents: &str, existing: Option<&fs::Metadata>) -> io::Result<bool> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let temp = dir.join(temp_name(path));
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
-        Ok(file) => file,
-        Err(err) if matches!(err.kind(), io::ErrorKind::PermissionDenied) => return Ok(false),
-        Err(err) if err.raw_os_error() == Some(libc::EROFS) => return Ok(false),
+/// Writes beside `path` and renames over it, returning the new stamp and a warning. `None`:
+/// the new file can't be made the old one's equal (owner, group, ACL, attributes), or the
+/// folder or the old file forbid it; nothing was changed.
+fn replace(
+    path: &Path,
+    contents: &str,
+    existing: Option<&fs::Metadata>,
+) -> io::Result<Option<(Option<Stamp>, Option<String>)>> {
+    let (temp, mut file) = match create_temp(path, |attempt| temp_name(path, attempt)) {
+        Ok(made) => made,
+        Err(err) if matches!(err.kind(), io::ErrorKind::PermissionDenied) => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::EROFS) => return Ok(None),
         Err(err) => return Err(err),
     };
     let written = (|| {
@@ -159,16 +313,16 @@ fn replace(path: &Path, contents: &str, existing: Option<&fs::Metadata>) -> io::
         if let (Some(meta), Some(original)) = (existing, &original) {
             let made = file.metadata()?;
             if made.uid() != meta.uid() {
-                return Ok(false);
+                return Ok(None);
             }
             // A new file takes its folder's group; giving it the old one's may be refused.
             if made.gid() != meta.gid()
                 && std::os::unix::fs::fchown(&file, None, Some(meta.gid())).is_err()
             {
-                return Ok(false);
+                return Ok(None);
             }
             if sys::copy_attributes(original, &file).is_err() {
-                return Ok(false);
+                return Ok(None);
             }
             file.set_permissions(meta.permissions())?;
         }
@@ -177,25 +331,59 @@ fn replace(path: &Path, contents: &str, existing: Option<&fs::Metadata>) -> io::
         match fs::rename(&temp, path) {
             Ok(()) => {}
             // Replacing deletes the old file, which an ACL may forbid where writing it isn't.
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
             Err(err) => return Err(err),
         }
-        // The ACL comes last: one that forbids deleting would have kept the temp file.
-        if let Some(original) = &original
-            && let Err(err) = sys::copy_acl(original, &file)
+        // The rename is only durable once the folder is flushed too. The contents are
+        // safe either way, so a folder that can't be flushed is no failure.
+        if let Some(dir) = path.parent()
+            && let Err(err) = File::open(dir).and_then(|dir| dir.sync_all())
         {
-            log::warn!("{}: its ACL wasn't kept: {err}", path.display());
+            log::warn!("{}: its folder wasn't flushed: {err}", path.display());
         }
-        Ok(true)
+        // The ACL comes last: one that forbids deleting would have kept the temp file.
+        let warning = original.as_ref().and_then(|original| {
+            sys::copy_acl(original, &file)
+                .err()
+                .map(|err| format!("its access control list (ACL) wasn't kept: {err}"))
+        });
+        // The stamp comes from the file written, not its path, so another program writing
+        // there meanwhile isn't taken for us. It is taken last, because the rename and the
+        // ACL change its ctime.
+        Ok(Some((
+            file.metadata().ok().map(|meta| Stamp::of(&meta)),
+            warning,
+        )))
     })();
-    if !matches!(written, Ok(true)) {
+    if !matches!(written, Ok(Some(_))) {
         let _ = fs::remove_file(&temp);
     }
     written
 }
 
+/// Makes a new file named `name(attempt)` beside `path`, trying another name if one is
+/// taken, as one left by a crash may be.
+fn create_temp(path: &Path, name: impl Fn(u32) -> String) -> io::Result<(PathBuf, File)> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut last = None;
+    for attempt in 0..TEMP_TRIES {
+        let temp = dir.join(name(attempt));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists)))
+}
+
 /// A hidden name beside `path`, ours alone, and short enough whatever its name.
-fn temp_name(path: &Path) -> String {
+fn temp_name(path: &Path, attempt: u32) -> String {
+    format!(".{}.kiled-{}", short_name(path), unique(attempt))
+}
+
+/// The start of `path`'s file name, cut at [`TEMP_NAME_PART`] bytes.
+fn short_name(path: &Path) -> String {
     let name = path
         .file_name()
         .map_or_else(|| "file".into(), |name| name.to_string_lossy());
@@ -203,15 +391,32 @@ fn temp_name(path: &Path) -> String {
     while !name.is_char_boundary(end) {
         end -= 1;
     }
+    name[..end].to_owned()
+}
+
+/// A suffix no other name made by this process, or another, shares.
+fn unique(attempt: u32) -> String {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.subsec_nanos());
-    format!(".{}.kiled-{}-{nanos}", &name[..end], std::process::id())
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{count}-{attempt}", std::process::id())
 }
 
 /// Writes over the file itself, keeping all about it but its contents: without truncating
 /// it first, flushed to disk, and with the old contents put back if that fails part way.
-fn overwrite(path: &Path, contents: &str) -> io::Result<()> {
+fn overwrite(path: &Path, contents: &str) -> io::Result<Option<Stamp>> {
+    overwrite_with(path, contents, &std::env::temp_dir(), write_from_start)
+}
+
+/// [`overwrite`], writing with `write` and keeping the recovery copy in `recovery_dir`.
+fn overwrite_with(
+    path: &Path,
+    contents: &str,
+    recovery_dir: &Path,
+    write: impl Fn(&File, &[u8]) -> io::Result<()>,
+) -> io::Result<Option<Stamp>> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -220,11 +425,58 @@ fn overwrite(path: &Path, contents: &str) -> io::Result<()> {
         .open(path)?;
     let mut old = Vec::new();
     file.read_to_end(&mut old)?;
-    let written = write_from_start(&file, contents.as_bytes());
-    if written.is_err() {
-        let _ = write_from_start(&file, &old);
+    // Writing in place isn't atomic: a crash part way, or a failed restore, would lose the
+    // old contents, so a copy is kept first, and the save refused if it can't be.
+    let recovery = if old.is_empty() {
+        None
+    } else {
+        Some(keep_recovery_copy(path, &old, recovery_dir).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "a copy of its contents couldn't be kept in {} first: {err}",
+                    recovery_dir.display()
+                ),
+            )
+        })?)
+    };
+    let written = write(&file, contents.as_bytes());
+    let result = match written {
+        Ok(()) => Ok(file.metadata().ok().map(|meta| Stamp::of(&meta))),
+        Err(err) => match write(&file, &old) {
+            Ok(()) => Err(err),
+            Err(restore) => {
+                let kept = recovery.as_ref().map_or_else(String::new, |copy| {
+                    format!("; its old contents are kept in {}", copy.display())
+                });
+                // The copy is the only whole one left now: it stays.
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("{err}, and putting it back as it was failed too ({restore}){kept}"),
+                ));
+            }
+        },
+    };
+    if let Some(copy) = &recovery {
+        let _ = fs::remove_file(copy);
     }
-    written
+    result
+}
+
+/// Writes `bytes`, the old contents of `path`, to a new private file in `dir`.
+fn keep_recovery_copy(path: &Path, bytes: &[u8], dir: &Path) -> io::Result<PathBuf> {
+    let copy = dir.join(format!("kiled-recovery-{}-{}", short_name(path), unique(0)));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&copy)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    if let Err(err) = written {
+        let _ = fs::remove_file(&copy);
+        return Err(err);
+    }
+    Ok(copy)
 }
 
 fn write_from_start(file: &File, bytes: &[u8]) -> io::Result<()> {
@@ -372,15 +624,38 @@ pub fn rename_entry(from: &Path, name: &str) -> io::Result<PathBuf> {
     if to == from {
         return Ok(from.to_owned());
     }
-    let source = fs::metadata(from)?;
-    match fs::metadata(&to) {
-        Ok(existing) if existing.ino() == source.ino() && existing.dev() == source.dev() => {}
+    // Links are entries like any other here: renaming one renames the link.
+    let source = fs::symlink_metadata(from)?;
+    match fs::symlink_metadata(&to) {
+        // The same entry under another case of its name, on a case-insensitive volume.
+        Ok(existing) if existing.ino() == source.ino() && existing.dev() == source.dev() => {
+            fs::rename(from, &to)?;
+        }
         Ok(_) => return Err(already_exists(name)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            rename_new(from, &to).map_err(|err| match err.kind() {
+                io::ErrorKind::AlreadyExists => already_exists(name),
+                _ => err,
+            })?;
+        }
         Err(err) => return Err(err),
     }
-    fs::rename(from, &to)?;
     Ok(to)
+}
+
+/// Renames `from` to `to` if nothing is there, in one step so that an entry made there
+/// meanwhile is never replaced: `AlreadyExists` then. A volume that can't do that in one
+/// step gets a check, then the rename.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match sys::rename_excl(from, to) {
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            fs::rename(from, to)
+        }
+        result => result,
+    }
 }
 
 /// Moves `path` into Finder's Trash (`~/.Trash`), so it can be put back from there. On a
@@ -400,32 +675,86 @@ fn move_to_trash_in(path: &Path, trash_dir: &Path) -> io::Result<PathBuf> {
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "it doesn't have a name"))?;
     fs::create_dir_all(trash_dir)?;
-    let mut dest = trash_dir.join(name);
-    if fs::symlink_metadata(&dest).is_ok() {
-        let stem = Path::new(name).file_stem().map_or_else(
-            || name.to_string_lossy().into_owned(),
-            |stem| stem.to_string_lossy().into_owned(),
-        );
-        let extension = Path::new(name)
-            .extension()
-            .map(|extension| extension.to_string_lossy().into_owned());
-        let mut n = 2;
-        loop {
-            let candidate = extension.as_ref().map_or_else(
+    let stem = Path::new(name).file_stem().map_or_else(
+        || name.to_string_lossy().into_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let extension = Path::new(name)
+        .extension()
+        .map(|extension| extension.to_string_lossy().into_owned());
+    for n in 1..=TRASH_TRIES {
+        let dest = if n == 1 {
+            trash_dir.join(name)
+        } else {
+            trash_dir.join(extension.as_ref().map_or_else(
                 || format!("{stem} {n}"),
                 |extension| format!("{stem} {n}.{extension}"),
-            );
-            dest = trash_dir.join(candidate);
-            if fs::symlink_metadata(&dest).is_err() {
-                break;
-            }
-            n += 1;
+            ))
+        };
+        // A rename won't cross volumes (`EXDEV`): an entry on another volume belongs in
+        // that volume's own trash, which is out of scope, so the error is passed on as it
+        // is. A name taken, even meanwhile, is never replaced: the next is tried.
+        match rename_new(path, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
         }
     }
-    // A rename won't cross volumes (`EXDEV`): an entry on another volume belongs in that
-    // volume's own trash, which is out of scope, so the error is passed on as it is.
-    fs::rename(path, &dest)?;
-    Ok(dest)
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "the Trash holds too many entries of that name",
+    ))
+}
+
+/// The home folder, `$HOME`, if set.
+#[must_use]
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `path` with the home folder written as `~`, for showing.
+#[must_use]
+pub fn abbreviate_home(path: &Path) -> String {
+    abbreviate_home_in(path, home().as_deref())
+}
+
+fn abbreviate_home_in(path: &Path, home: Option<&Path>) -> String {
+    // A home of `/` would turn every path into `~/…`, which reads as something else.
+    match home
+        .filter(|home| *home != Path::new("/"))
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// A typed path with a leading `~` (alone or before `/`) as the home folder. `~user` and
+/// paths without a home folder are left as typed.
+#[must_use]
+pub fn expand_home(text: &str) -> PathBuf {
+    expand_home_in(text, home().as_deref())
+}
+
+fn expand_home_in(text: &str, home: Option<&Path>) -> PathBuf {
+    match (home, text.strip_prefix('~')) {
+        (Some(home), Some(rest)) if rest.is_empty() || rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(text),
+    }
+}
+
+/// The name to show for `path`: its last part, or the whole path for one without (`/`).
+#[must_use]
+pub fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -448,6 +777,310 @@ mod tests {
         fs::write(dir.join("latin1"), b"caf\xe9").unwrap();
         assert!(matches!(load(&dir.join("bin")), Err(LoadError::Binary)));
         assert!(matches!(load(&dir.join("latin1")), Err(LoadError::NotUtf8)));
+    }
+
+    #[test]
+    fn load_should_refuse_a_fifo() {
+        let dir = scratch("fifo");
+        let fifo = dir.join("pipe");
+        sys::mkfifo(&fifo).unwrap();
+        // Opening it without O_NONBLOCK would wait here for a writer that never comes.
+        assert!(matches!(load(&fifo), Err(LoadError::NotAFile)));
+        assert!(matches!(load(&dir), Err(LoadError::NotAFile)));
+    }
+
+    #[test]
+    fn load_file_should_stamp_the_file_read_and_tell_where_links_lead() {
+        let dir = scratch("load-file");
+        let target = dir.join("target.rs");
+        let link = dir.join("link.rs");
+        fs::write(&target, "text").unwrap();
+        symlink("target.rs", &link).unwrap();
+        let loaded = load_file(&link).unwrap();
+        assert_eq!(
+            loaded,
+            Loaded {
+                text: "text".to_owned(),
+                stamp: stamp(&target).unwrap(),
+                target,
+            }
+        );
+    }
+
+    #[test]
+    fn stamp_should_differ_after_same_length_write_with_preserved_mtime() {
+        let dir = scratch("stamp");
+        let path = dir.join("a.rs");
+        fs::write(&path, "aaa").unwrap();
+        let before = stamp(&path).unwrap();
+        // ctime has a nanosecond clock, but a coarse one on some volumes.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "bbb").unwrap();
+        // As `cp -p` or `touch -r` would: the old modification time put back.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified.unwrap())
+            .unwrap();
+        let after = stamp(&path).unwrap();
+        assert_eq!(
+            (after.modified, after.len, after == before),
+            (before.modified, before.len, false)
+        );
+    }
+
+    #[test]
+    fn save_should_return_the_stamp_the_file_then_has() {
+        let dir = scratch("save-stamp");
+        let path = dir.join("a.rs");
+        let created = save(&path, "new").unwrap();
+        assert_eq!(created, stamp(&path).unwrap());
+        // Replacing renames, which changes ctime: the stamp must come after that.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let replaced = save(&path, "newer").unwrap();
+        assert_eq!(
+            (replaced, disk_state(&path, &Some(replaced))),
+            (stamp(&path).unwrap(), DiskState::Unchanged)
+        );
+    }
+
+    #[test]
+    fn save_file_should_refuse_when_a_link_now_leads_elsewhere() {
+        let dir = scratch("relinked");
+        let link = dir.join("link.rs");
+        fs::write(dir.join("a.rs"), "a").unwrap();
+        fs::write(dir.join("b.rs"), "b").unwrap();
+        symlink("a.rs", &link).unwrap();
+        let target = load_file(&link).unwrap().target;
+        fs::remove_file(&link).unwrap();
+        symlink("b.rs", &link).unwrap();
+        let err = save_file(&link, "new", Some(&target)).unwrap_err();
+        assert_eq!(
+            (
+                err.to_string().contains("open it again"),
+                fs::read_to_string(dir.join("a.rs")).unwrap(),
+                fs::read_to_string(dir.join("b.rs")).unwrap()
+            ),
+            (true, "a".to_owned(), "b".to_owned())
+        );
+        let saved = save_file(&link, "new", Some(&dir.join("b.rs"))).unwrap();
+        assert_eq!(
+            (
+                saved.target,
+                saved.warning,
+                fs::read_to_string(dir.join("b.rs")).unwrap()
+            ),
+            (dir.join("b.rs"), None, "new".to_owned())
+        );
+    }
+
+    #[test]
+    fn create_temp_should_try_another_name_when_one_is_taken() {
+        let dir = scratch("temp-taken");
+        let path = dir.join("a.rs");
+        fs::write(dir.join(".taken"), "left by a crash").unwrap();
+        let name = |attempt: u32| {
+            if attempt == 0 {
+                ".taken".to_owned()
+            } else {
+                format!(".free-{attempt}")
+            }
+        };
+        let (temp, _file) = create_temp(&path, name).unwrap();
+        assert_eq!(
+            (temp, fs::read_to_string(dir.join(".taken")).unwrap()),
+            (dir.join(".free-1"), "left by a crash".to_owned())
+        );
+    }
+
+    /// Writes half of what it is given, then fails, for the first `failures` calls.
+    fn failing_writer(failures: usize) -> impl Fn(&File, &[u8]) -> io::Result<()> {
+        let calls = std::cell::Cell::new(0);
+        move |file, bytes| {
+            calls.set(calls.get() + 1);
+            if calls.get() <= failures {
+                file.write_all_at(&bytes[..bytes.len() / 2], 0)?;
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            write_from_start(file, bytes)
+        }
+    }
+
+    #[test]
+    fn overwrite_should_put_back_the_old_contents_and_drop_the_recovery_copy() {
+        let dir = scratch("overwrite-restored");
+        let recovery = dir.join("recovery");
+        fs::create_dir_all(&recovery).unwrap();
+        let path = dir.join("a.rs");
+        fs::write(&path, "old contents").unwrap();
+        let err =
+            overwrite_with(&path, "brand new text", &recovery, failing_writer(1)).unwrap_err();
+        assert_eq!(
+            (
+                err.raw_os_error(),
+                fs::read_to_string(&path).unwrap(),
+                fs::read_dir(&recovery).unwrap().count()
+            ),
+            (Some(libc::ENOSPC), "old contents".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn overwrite_should_name_the_recovery_copy_when_putting_back_fails() {
+        let dir = scratch("overwrite-lost");
+        let recovery = dir.join("recovery");
+        fs::create_dir_all(&recovery).unwrap();
+        let path = dir.join("a.rs");
+        fs::write(&path, "old contents").unwrap();
+        let err = overwrite_with(&path, "brand new text", &recovery, failing_writer(2))
+            .unwrap_err()
+            .to_string();
+        let copies: Vec<PathBuf> = fs::read_dir(&recovery)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(
+            (
+                err.contains("failed too"),
+                err.contains(&copies[0].display().to_string()),
+                fs::read_to_string(&copies[0]).unwrap(),
+                fs::metadata(&copies[0]).unwrap().permissions().mode() & 0o777
+            ),
+            (true, true, "old contents".to_owned(), 0o600)
+        );
+    }
+
+    #[test]
+    fn overwrite_should_leave_no_recovery_copy_after_success() {
+        let dir = scratch("overwrite-ok");
+        let recovery = dir.join("recovery");
+        fs::create_dir_all(&recovery).unwrap();
+        let path = dir.join("a.rs");
+        fs::write(&path, "old").unwrap();
+        let stamped = overwrite_with(&path, "new", &recovery, write_from_start).unwrap();
+        assert_eq!(
+            (
+                stamped,
+                fs::read_to_string(&path).unwrap(),
+                fs::read_dir(&recovery).unwrap().count()
+            ),
+            (Some(stamp(&path).unwrap()), "new".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn rename_excl_should_not_replace_an_empty_folder() {
+        let dir = scratch("rename-excl");
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::write(dir.join("a/kept"), "").unwrap();
+        // A plain rename would replace the empty `b`.
+        let err = sys::rename_excl(&dir.join("a"), &dir.join("b")).unwrap_err();
+        assert_eq!(
+            (err.kind(), dir.join("a/kept").exists()),
+            (io::ErrorKind::AlreadyExists, true)
+        );
+    }
+
+    #[test]
+    fn rename_entry_should_rename_a_dangling_symlink() {
+        let dir = scratch("rename-dangling");
+        let from = dir.join("link");
+        symlink("gone", &from).unwrap();
+        let to = rename_entry(&from, "renamed").unwrap();
+        assert_eq!(
+            (
+                fs::read_link(&to).unwrap(),
+                fs::symlink_metadata(&from).is_err()
+            ),
+            (PathBuf::from("gone"), true)
+        );
+    }
+
+    #[test]
+    fn move_to_trash_in_should_not_replace_an_empty_folder() {
+        let dir = scratch("trash-folder");
+        let trash = dir.join("trash");
+        fs::create_dir_all(trash.join("src")).unwrap();
+        fs::create_dir_all(dir.join("source/src")).unwrap();
+        fs::write(dir.join("source/src/kept"), "").unwrap();
+        let dest = move_to_trash_in(&dir.join("source/src"), &trash).unwrap();
+        assert_eq!(
+            (
+                dest.clone(),
+                dest.join("kept").exists(),
+                trash.join("src").is_dir()
+            ),
+            (trash.join("src 2"), true, true)
+        );
+    }
+
+    #[test]
+    fn disk_state_should_tell_unchanged_changed_and_missing() {
+        let dir = scratch("disk-state");
+        let path = dir.join("a.rs");
+        let saved = Some(save(&path, "aaa").unwrap());
+        let unchanged = disk_state(&path, &saved);
+        let unknown = disk_state(&path, &None);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "bbb").unwrap();
+        let changed = disk_state(&path, &saved);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            (unchanged, unknown, changed, disk_state(&path, &saved)),
+            (
+                DiskState::Unchanged,
+                DiskState::Changed,
+                DiskState::Changed,
+                DiskState::Missing
+            )
+        );
+    }
+
+    #[test]
+    fn home_helpers_should_abbreviate_expand_and_name() {
+        let home = Some(Path::new("/Users/me"));
+        assert_eq!(
+            (
+                abbreviate_home_in(Path::new("/Users/me"), home),
+                abbreviate_home_in(Path::new("/Users/me/code/a.rs"), home),
+                abbreviate_home_in(Path::new("/Users/meg/a.rs"), home),
+                abbreviate_home_in(Path::new("/etc/hosts"), Some(Path::new("/"))),
+                abbreviate_home_in(Path::new("/etc/hosts"), None),
+            ),
+            (
+                "~".to_owned(),
+                "~/code/a.rs".to_owned(),
+                "/Users/meg/a.rs".to_owned(),
+                "/etc/hosts".to_owned(),
+                "/etc/hosts".to_owned()
+            )
+        );
+        assert_eq!(
+            (
+                expand_home_in("~", home),
+                expand_home_in("~/code", home),
+                expand_home_in("~nobody/x", home),
+                expand_home_in("~/code", None),
+                expand_home_in("/a/~", home),
+            ),
+            (
+                PathBuf::from("/Users/me"),
+                PathBuf::from("/Users/me/code"),
+                PathBuf::from("~nobody/x"),
+                PathBuf::from("~/code"),
+                PathBuf::from("/a/~")
+            )
+        );
+        assert_eq!(
+            (
+                display_name(Path::new("/a/b.rs")),
+                display_name(Path::new("/"))
+            ),
+            ("b.rs".to_owned(), "/".to_owned())
+        );
     }
 
     #[test]
