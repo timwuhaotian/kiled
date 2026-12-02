@@ -4,6 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use gpui::{
@@ -159,11 +160,17 @@ impl FileTree {
         self.refresh(cx);
     }
 
-    /// Reads every expanded folder again, for changes made elsewhere.
+    /// Reads every expanded folder again, for changes made elsewhere. A name being typed
+    /// stays (the window coming back from another app refreshes) unless what it names
+    /// went meanwhile: the entry being renamed, or the folder a new one goes in.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        // A refresh re-reads the disk the edit was naming something on; the edit goes.
-        // The workspace refreshes after a create it handled, whose edit is already over.
-        self.editing = None;
+        let target_gone = self.editing.as_ref().is_some_and(|edit| match &edit.kind {
+            InlineKind::Rename { from } => std::fs::symlink_metadata(from).is_err(),
+            InlineKind::Create { dir, .. } => !dir.is_dir(),
+        });
+        if target_gone {
+            self.editing = None;
+        }
         self.listings.clear();
         self.expanded.retain(|dir| dir.is_dir());
         self.rebuild();
@@ -380,6 +387,12 @@ impl FileTree {
             cx,
         );
         self.show_editing(&field, window, cx);
+    }
+
+    /// Whether a name is being typed inline (a rename, a new entry).
+    #[cfg(test)]
+    pub fn is_naming(&self) -> bool {
+        self.editing.is_some()
     }
 
     /// Whether `path` (a folder) is expanded in the tree.
@@ -630,7 +643,7 @@ fn toolbar_button(
 }
 
 /// One row: indent, expand mark, name (or the field naming it). A left-click opens it,
-/// a right-click selects it and asks the workspace for its menu.
+/// a right-click (or control-click) selects it and asks the workspace for its menu.
 fn tree_row(
     index: usize,
     row: &Row,
@@ -643,6 +656,23 @@ fn tree_row(
     let row_path = row.path.clone();
     let row_is_dir = row.is_dir;
     let click_tree = tree.clone();
+    let open_menu = Rc::new(
+        move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            let position = event.position;
+            // Keeps the menu's focus: without it, the tree takes focus back after this
+            // handler runs.
+            window.prevent_default();
+            tree.update(cx, |tree, cx| {
+                tree.selected = Some(index);
+                cx.notify();
+                cx.emit(TreeEvent::ContextMenu {
+                    path: row_path.clone(),
+                    is_dir: row_is_dir,
+                    position,
+                });
+            });
+        },
+    );
     #[expect(clippy::cast_precision_loss, reason = "folder depth")]
     let indent = px(8. + INDENT * row.depth as f32);
     div()
@@ -674,26 +704,24 @@ fn tree_row(
                 }),
         )
         .child(row_label(row, field, colors))
+        .on_mouse_down(MouseButton::Right, {
+            let open_menu = open_menu.clone();
+            move |event: &MouseDownEvent, window, cx| open_menu(event, window, cx)
+        })
+        // Control-click is the Mac's right-click.
         .on_mouse_down(
-            MouseButton::Right,
+            MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
-                let position = event.position;
-                // Keeps the menu's focus: without it, the tree takes focus
-                // back after this handler runs.
-                window.prevent_default();
-                tree.update(cx, |tree, cx| {
-                    tree.selected = Some(index);
-                    cx.notify();
-                    cx.emit(TreeEvent::ContextMenu {
-                        path: row_path.clone(),
-                        is_dir: row_is_dir,
-                        position,
-                    });
-                });
+                if event.modifiers.control {
+                    open_menu(event, window, cx);
+                }
             },
         )
-        .on_click(move |_: &ClickEvent, _, cx| {
-            click_tree.update(cx, |tree, cx| tree.activate(index, cx));
+        .on_click(move |event: &ClickEvent, _, cx| {
+            // Its release ends the control-click that opened the menu.
+            if !event.modifiers().control {
+                click_tree.update(cx, |tree, cx| tree.activate(index, cx));
+            }
         })
 }
 
@@ -852,6 +880,53 @@ mod tests {
             TreeEvent::ContextMenu { is_dir, .. } => assert!(is_dir),
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[gpui::test]
+    fn a_control_click_on_a_row_should_offer_its_menu_and_not_open_it(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("kiled-tree-ctrl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let (tree, cx) = cx.add_window_view(|_, cx| FileTree::new(cx));
+        tree.update(cx, |tree, cx| tree.set_root(Some(dir), cx));
+        cx.run_until_parked();
+        let mut events = cx.events::<TreeEvent, _>(&tree);
+        let row = cx.debug_bounds("tree-row-0").expect("first row");
+        cx.simulate_click(row.center(), gpui::Modifiers::control());
+        cx.run_until_parked();
+        let mut got = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            got.push(matches!(
+                event,
+                TreeEvent::ContextMenu { is_dir: false, .. }
+            ));
+        }
+        // The menu, and no Open from the click's release.
+        assert_eq!(got, vec![true]);
+    }
+
+    #[gpui::test]
+    fn a_refresh_should_keep_a_rename_until_its_file_goes(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("kiled-tree-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let (tree, cx) = cx.add_window_view(|_, cx| FileTree::new(cx));
+        let kept = tree.update_in(cx, |tree, window, cx| {
+            tree.set_root(Some(dir.clone()), cx);
+            tree.begin_rename_at(&dir.join("a.txt"), window, cx);
+            tree.refresh(cx);
+            tree.is_naming() && tree.rows.iter().any(|row| row.editing)
+        });
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        let dropped = tree.update(cx, |tree, cx| {
+            tree.refresh(cx);
+            !tree.is_naming()
+        });
+        assert_eq!((kept, dropped), (true, true));
     }
 
     #[gpui::test]

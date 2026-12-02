@@ -203,7 +203,7 @@ fn register_app_actions(cx: &mut App) {
     cx.on_action(|_: &OpenSettings, cx| settings_window::open(cx));
     cx.on_action(|_: &OpenKeymap, cx| match config::keymap_file() {
         Ok(path) => workspace::open_in_window(vec![path], cx),
-        Err(err) => log::error!("{err}"),
+        Err(err) => workspace::show_error(format!("Can't open keymap.toml: {err}."), cx),
     });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());

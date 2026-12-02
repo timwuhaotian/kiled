@@ -256,6 +256,8 @@ commands! {
     ShowHover: "show_hover", "Show Hover", Language, Editor, e::ShowHover, ["cmd-k cmd-i"];
     FormatDocument: "format_document", "Format Document", Language, Editor,
         e::FormatDocument, ["shift-alt-f"];
+    RestartLanguageServer: "restart_language_server", "Restart Language Server", Language,
+        Workspace, w::RestartLanguageServer, [];
     // View
     Palette: "command_palette", "Command Palette…", View, Workspace,
         w::CommandPalette, ["cmd-shift-p", "f1"];
@@ -606,6 +608,30 @@ mod tests {
     #[test]
     fn template_should_parse_and_change_nothing() {
         assert_eq!(resolve(Some(TEMPLATE)), resolve(None));
+    }
+
+    #[test]
+    fn restart_language_server_should_be_a_palette_command_keys_can_bind() {
+        let command = Command::parse("restart_language_server");
+        let (table, errors) = resolve(Some(
+            "[bindings]\n\"cmd-k r\" = \"restart_language_server\"\n",
+        ));
+        assert_eq!(
+            (
+                command.map(|command| (command.title(), command.group(), command.scope())),
+                command
+                    .and_then(Command::action)
+                    .map(|action| action.name()),
+                errors,
+                command_for(&table, "cmd-k r"),
+            ),
+            (
+                Some(("Restart Language Server", Group::Language, Scope::Workspace)),
+                Some("workspace::RestartLanguageServer"),
+                vec![],
+                Some(Command::RestartLanguageServer),
+            )
+        );
     }
 
     #[test]
