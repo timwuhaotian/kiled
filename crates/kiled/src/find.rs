@@ -9,8 +9,9 @@ use gpui::{
 };
 use kiled_core::{
     edit::Change,
-    ops,
-    search::{self, MATCH_LIMIT, Query},
+    movement, ops,
+    search::{Compiled, MATCH_LIMIT, Query},
+    text::is_word_char,
 };
 
 use crate::{
@@ -19,7 +20,17 @@ use crate::{
     theme::Theme,
 };
 
-actions!(find, [ToggleCase, ToggleWord, ToggleRegex, ReplaceAll]);
+actions!(
+    find,
+    [
+        ToggleCase,
+        ToggleWord,
+        ToggleRegex,
+        ReplaceAll,
+        NextField,
+        PreviousField
+    ]
+);
 
 /// The find bar's keys; fixed, and live while one of its fields has focus.
 pub fn bindings() -> Vec<KeyBinding> {
@@ -34,8 +45,13 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-alt-w", ToggleWord, cx),
         KeyBinding::new("cmd-alt-r", ToggleRegex, cx),
         KeyBinding::new("cmd-enter", ReplaceAll, cx),
+        KeyBinding::new("tab", NextField, cx),
+        KeyBinding::new("shift-tab", PreviousField, cx),
     ]
 }
+
+/// What the matches were found in: the revision, and the preedit's range and text.
+type Searched = (u64, Option<(Range<usize>, String)>);
 
 /// An open find bar and its matches.
 pub struct FindBar {
@@ -48,20 +64,31 @@ pub struct FindBar {
     /// The match the editor's selection is on.
     pub(crate) current: Option<usize>,
     error: Option<SharedString>,
+    /// The query as last compiled and what it compiled to, kept so that an edit doesn't
+    /// compile it again: only a new query or option does.
+    compiled: Option<(Query, Option<Compiled>)>,
     /// The text the matches are of: its revision, and where the IME's preedit was in it
-    /// (which changes the text without a new revision).
-    searched: Option<(u64, Option<Range<usize>>)>,
+    /// and what it said (which change the text without a new revision; picking another
+    /// candidate of the same length changes only the last).
+    searched: Option<Searched>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Editor {
     /// Cmd-F (or Cmd-Alt-F with `replace`): opens the bar, or focuses it, seeded with the
-    /// selection when it is on one line.
+    /// selection when it is on one line, else with the word at the cursor, as VS Code does.
     pub(crate) fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         let primary = *self.doc.selections().primary();
-        let seed = (!primary.is_empty())
-            .then(|| self.doc.rope().slice(primary.range()).to_string())
-            .filter(|text| !text.contains('\n'));
+        let rope = self.doc.rope();
+        let seed = if primary.is_empty() {
+            let word = movement::word_at(rope, primary.head);
+            rope.get_char(word.start)
+                .is_some_and(is_word_char)
+                .then(|| rope.slice(word).to_string())
+        } else {
+            Some(rope.slice(primary.range()).to_string())
+        }
+        .filter(|text| !text.contains('\n'));
         if self.find.is_none() {
             let query = cx.new(|cx| {
                 TextField::new(seed.as_deref().unwrap_or_default(), window, cx)
@@ -81,6 +108,7 @@ impl Editor {
                 matches: Vec::new(),
                 current: None,
                 error: None,
+                compiled: None,
                 searched: None,
                 _subscriptions: subscriptions,
             });
@@ -146,36 +174,58 @@ impl Editor {
         }
     }
 
-    /// Finds again when the query, its options or the text changed.
+    /// Finds again when the query, its options or the text changed, and works out which
+    /// match the selection is on (which changes as the cursor moves, without an edit).
     pub(crate) fn refresh_find(&mut self, cx: &mut Context<Self>) {
-        let text = (self.doc.revision(), self.doc.marked());
         let Some(find) = &mut self.find else {
             return;
         };
-        if find.searched.as_ref() == Some(&text) {
-            return;
+        let typed = find.query.read(cx).text();
+        let stale = find.compiled.as_ref().is_none_or(|(query, _)| {
+            query.text != typed
+                || query.case_sensitive != find.options.case_sensitive
+                || query.whole_word != find.options.whole_word
+                || query.regex != find.options.regex
+        });
+        if stale {
+            let query = Query {
+                text: typed.to_owned(),
+                ..find.options.clone()
+            };
+            let compiled = match query.compiled() {
+                Ok(compiled) => {
+                    find.error = None;
+                    compiled
+                }
+                Err(err) => {
+                    find.error = Some(err.lines().last().unwrap_or("invalid").to_owned().into());
+                    None
+                }
+            };
+            find.compiled = Some((query, compiled));
+            find.searched = None;
         }
-        find.searched = Some(text);
-        let query = Query {
-            text: find.query.read(cx).text().to_owned(),
-            ..find.options.clone()
-        };
-        match query.compile() {
-            Ok(Some(regex)) => {
-                find.matches = search::find_all(self.doc.rope(), &regex);
-                find.error = None;
-            }
-            Ok(None) => {
-                find.matches.clear();
-                find.error = None;
-            }
-            Err(err) => {
-                find.matches.clear();
-                find.error = Some(err.lines().last().unwrap_or("invalid").to_owned().into());
-            }
+        let marked = self.doc.marked().map(|range| {
+            let text = self.doc.rope().slice(range.clone()).to_string();
+            (range, text)
+        });
+        let text = (self.doc.revision(), marked);
+        if find.searched.as_ref() != Some(&text) {
+            find.searched = Some(text);
+            find.matches = match find
+                .compiled
+                .as_ref()
+                .and_then(|(_, compiled)| compiled.as_ref())
+            {
+                Some(compiled) => compiled.find_all(self.doc.rope()),
+                None => Vec::new(),
+            };
         }
         let primary = self.doc.selections().primary().range();
-        find.current = find.matches.iter().position(|found| *found == primary);
+        find.current = find
+            .matches
+            .binary_search_by(|found| (found.start, found.end).cmp(&(primary.start, primary.end)))
+            .ok();
     }
 
     /// Selects the next match after the selection (or before it), wrapping around. With
@@ -225,26 +275,26 @@ impl Editor {
     fn toggle(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Query)) {
         if let Some(find) = &mut self.find {
             f(&mut find.options);
-            find.searched = None;
         }
         self.refresh_find(cx);
         cx.notify();
     }
 
-    fn replacement_for(&self, found: &Range<usize>, cx: &Context<Self>) -> Option<String> {
-        let find = self.find.as_ref()?;
-        let query = Query {
-            text: find.query.read(cx).text().to_owned(),
-            ..find.options.clone()
+    /// Tab / Shift-Tab: between the Find and Replace fields while Replace shows.
+    fn switch_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else {
+            return;
         };
-        let regex = query.compile().ok()??;
-        let matched = self.doc.rope().slice(found.clone()).to_string();
-        Some(search::replacement(
-            &regex,
-            query.regex,
-            &matched,
-            find.replacement.read(cx).text(),
-        ))
+        if !find.replacing {
+            return;
+        }
+        let field = if find.query.focus_handle(cx).is_focused(window) {
+            find.replacement.clone()
+        } else {
+            find.query.clone()
+        };
+        field.update(cx, TextField::select_all);
+        window.focus(&field.focus_handle(cx));
     }
 
     /// Enter in the Replace field: the current match is replaced, and the next selected.
@@ -259,31 +309,45 @@ impl Editor {
             self.select_match(true, false, cx);
             return;
         };
-        let Some(text) = self.replacement_for(&found, cx) else {
+        let Some(find) = &mut self.find else {
             return;
         };
+        let template = find.replacement.read(cx).text();
+        let Some(text) = find
+            .compiled
+            .as_mut()
+            .and_then(|(_, compiled)| compiled.as_mut())
+            .map(|compiled| compiled.replacement(self.doc.rope(), &found, template))
+        else {
+            return;
+        };
+        let was_empty = found.is_empty();
         self.edit(cx, |doc| ops::replace_range(doc, found, &text));
         self.refresh_find(cx);
-        self.select_match(true, true, cx);
+        // After an empty match (`$`, say) the cursor can sit on the same match again; step
+        // past it rather than replacing at the same spot forever.
+        self.select_match(true, !was_empty, cx);
     }
 
-    /// Every match replaced, as one undo step.
+    /// Every match replaced, as one undo step: all of them, not just the ones counted.
     fn replace_all(&mut self, cx: &mut Context<Self>) {
         self.refresh_find(cx);
-        let matches = self
-            .find
-            .as_ref()
-            .map(|find| find.matches.clone())
-            .unwrap_or_default();
-        let changes: Vec<Change> = matches
-            .iter()
-            .filter_map(|found| {
-                Some(Change {
-                    range: found.clone(),
-                    text: self.replacement_for(found, cx)?,
-                })
-            })
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let template = find.replacement.read(cx).text();
+        let changes: Vec<Change> = find
+            .compiled
+            .as_mut()
+            .and_then(|(_, compiled)| compiled.as_mut())
+            .map(|compiled| compiled.replace_all(self.doc.rope(), template))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(range, text)| Change { range, text })
             .collect();
+        if changes.is_empty() {
+            return;
+        }
         self.edit(cx, |doc| ops::apply_edits(doc, changes));
         self.refresh_find(cx);
     }
@@ -354,6 +418,8 @@ impl Editor {
             div()
                 .id("find-bar")
                 .key_context("FindBar")
+                // Clicks on the bar stay on the bar, not the text beneath it.
+                .occlude()
                 .absolute()
                 .top(px(6.))
                 .right(px(18.))
@@ -378,6 +444,12 @@ impl Editor {
                     this.toggle(cx, |query| query.regex = !query.regex);
                 }))
                 .on_action(cx.listener(|this, _: &ReplaceAll, _, cx| this.replace_all(cx)))
+                .on_action(cx.listener(|this, _: &NextField, window, cx| {
+                    this.switch_field(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &PreviousField, window, cx| {
+                    this.switch_field(window, cx);
+                }))
                 .child(find_row)
                 .children(replace_row)
                 .into_any_element(),
@@ -421,6 +493,7 @@ fn replace_row(
         .child(field_box(field, colors))
         .child(
             bar_button("replace-one", "Replace", colors)
+                .debug_selector(|| "replace-one".to_owned())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_one(cx))),
         )
         .child(
@@ -520,7 +593,8 @@ fn toggle(
 
 #[cfg(test)]
 mod tests {
-    use gpui::TestAppContext;
+    use gpui::{EntityInputHandler, Modifiers, TestAppContext, point};
+    use kiled_core::ops;
 
     use crate::editor::tests::editor_with;
 
@@ -537,9 +611,11 @@ mod tests {
         assert_eq!((first, third, back), (0..3, 16..19, 8..11));
     }
 
+    // Tests that type a query start on an empty line: on a word, Cmd-F seeds the query
+    // from it.
     #[gpui::test]
     fn replace_all_should_be_one_undo_step(cx: &mut TestAppContext) {
-        let (editor, cx) = editor_with("a1 a2 a3", None, cx);
+        let (editor, cx) = editor_with("\na1 a2 a3", None, cx);
         cx.simulate_keystrokes("cmd-alt-f");
         cx.simulate_input("a");
         cx.simulate_keystrokes("cmd-alt-f");
@@ -550,7 +626,81 @@ mod tests {
         let undone = editor.read_with(cx, |editor, _| editor.doc.rope().to_string());
         assert_eq!(
             (replaced, undone),
-            ("b1 b2 b3".to_owned(), "a1 a2 a3".to_owned())
+            ("\nb1 b2 b3".to_owned(), "\na1 a2 a3".to_owned())
         );
+    }
+
+    #[gpui::test]
+    fn clicking_replace_should_replace_the_current_match(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("\nfoo bar foo", None, cx);
+        cx.simulate_keystrokes("cmd-alt-f");
+        cx.simulate_input("foo");
+        cx.simulate_keystrokes("cmd-alt-f");
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        let button = cx.debug_bounds("replace-one").expect("the Replace button");
+        let at = point(button.center().x, button.center().y);
+        cx.simulate_click(at, Modifiers::none());
+        let text = editor.read_with(cx, |editor, _| editor.doc.rope().to_string());
+        assert_eq!(text, "\nx bar foo");
+    }
+
+    #[gpui::test]
+    fn the_counter_should_follow_the_cursor_without_an_edit(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("foo foo foo", None, cx);
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("foo");
+        let current = editor.update(cx, |editor, cx| {
+            ops::select_range(&mut editor.doc, 8..11);
+            editor.refresh_find(cx);
+            editor.find.as_ref().and_then(|find| find.current)
+        });
+        assert_eq!(current, Some(2));
+    }
+
+    #[gpui::test]
+    fn cmd_f_should_seed_from_the_word_at_the_cursor(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("let alpha = beta;", None, cx);
+        editor.update(cx, |editor, _| ops::select_range(&mut editor.doc, 13..13));
+        cx.simulate_keystrokes("cmd-f enter");
+        let (query, selected) = editor.read_with(cx, |editor, cx| {
+            let find = editor.find.as_ref().expect("the find bar");
+            (
+                find.query.read(cx).text().to_owned(),
+                editor.doc.selections().primary().range(),
+            )
+        });
+        assert_eq!((query.as_str(), selected), ("beta", 12..16));
+    }
+
+    #[gpui::test]
+    fn tab_should_move_between_find_and_replace(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("\na1 a2", None, cx);
+        cx.simulate_keystrokes("cmd-alt-f");
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("b");
+        cx.simulate_keystrokes("shift-tab");
+        cx.simulate_input("a1");
+        cx.simulate_keystrokes("tab cmd-enter");
+        let text = editor.read_with(cx, |editor, _| editor.doc.rope().to_string());
+        assert_eq!(text, "\nb a2");
+    }
+
+    #[gpui::test]
+    fn picking_another_preedit_of_the_same_length_should_find_again(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("ab ", None, cx);
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("y");
+        let found = editor.update_in(cx, |editor, window, cx| {
+            ops::select_range(&mut editor.doc, 3..3);
+            editor.replace_and_mark_text_in_range(None, "x", None, window, cx);
+            editor.refresh_find(cx);
+            editor.replace_and_mark_text_in_range(None, "y", None, window, cx);
+            editor.refresh_find(cx);
+            editor.find.as_ref().map(|find| find.matches.clone())
+        });
+        let found = found.unwrap_or_default();
+        assert_eq!((found.len(), found.first()), (1, Some(&(3..4))));
     }
 }
