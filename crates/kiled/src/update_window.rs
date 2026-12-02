@@ -141,10 +141,11 @@ impl UpdateWindow {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.shown, Shown::Ready(_)) {
-            update::restart(cx);
-        } else {
-            window.remove_window();
+        match self.shown {
+            Shown::Ready(_) => update::restart(cx),
+            // Try Again is the failure's primary answer.
+            Shown::Failed(_) => update::check_now(cx),
+            Shown::Working(_) | Shown::UpToDate => window.remove_window(),
         }
     }
 
@@ -245,7 +246,12 @@ impl UpdateWindow {
                 primary("update-restart", "Restart Now", c)
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| update::restart(cx))),
             ),
-            Shown::UpToDate | Shown::Failed(_) => row.child(dismiss("update-ok", "OK")),
+            Shown::UpToDate => row.child(dismiss("update-ok", "OK")),
+            // A failure is mostly the network: another check, in this window, is one click.
+            Shown::Failed(_) => row.child(dismiss("update-ok", "OK")).child(
+                primary("update-retry", "Try Again", c)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| update::check_now(cx))),
+            ),
         }
     }
 }
@@ -426,6 +432,46 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(open_windows(cx).len(), 0);
+    }
+
+    #[gpui::test]
+    fn try_again_should_run_another_check_in_the_same_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.bind_keys(bindings());
+            update::init_for_test(cx);
+            show(Shown::Failed("offline".into()), cx);
+        });
+        cx.run_until_parked();
+        let [window] = open_windows(cx)[..] else {
+            panic!("one update window");
+        };
+        assert_eq!(headline(window, cx), "Kiled can't update right now");
+        window
+            .update(cx, |this, window, cx| {
+                window.focus(&this.focus_handle);
+                window.dispatch_action(Box::new(Confirm), cx);
+            })
+            .unwrap();
+        // The check starts at once, shown in the same window.
+        assert_eq!(open_windows(cx).len(), 1);
+        assert!(
+            window
+                .update(cx, |this, _, _| matches!(this.shown, Shown::Working(_)))
+                .unwrap()
+        );
+        // A test binary isn't an installed Kiled.app, so the new check fails again, there.
+        cx.run_until_parked();
+        let (shown, detail) = window
+            .update(cx, |this, _, _| {
+                (matches!(this.shown, Shown::Failed(_)), this.words().1)
+            })
+            .unwrap();
+        assert!(
+            shown && detail.starts_with("Kiled can only update"),
+            "{detail}"
+        );
+        assert_eq!(open_windows(cx).len(), 1);
     }
 
     #[test]

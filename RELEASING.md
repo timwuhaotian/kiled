@@ -3,8 +3,15 @@
 Maintainers build, sign and notarize releases locally; CI never builds them. Users always get
 one file, [`Kiled-arm64.dmg`](https://raw.githubusercontent.com/timwuhaotian/kiled/main/releases/Kiled-arm64.dmg),
 and never see a version number: versions are for us (`Cargo.toml`, Info.plist, `CHANGELOG.md`,
-commit messages). Installed copies read `releases/latest.toml` beside it to update themselves
-(DESIGN.md §13).
+commit messages). Installed copies read the manifests beside it to update themselves
+(DESIGN.md §13):
+
+- `releases/manifest.toml`: `version`, `sha256` and `url`, the DMG's address. Kiled releases after
+  0.0.14 read it first; it ignores keys it doesn't know, so later releases may add some.
+- `releases/latest.toml`: `version` and `sha256` only. Kiled 0.0.14 and earlier read only this
+  file, with the DMG at the fixed `releases/Kiled-arm64.dmg`, and refuse any other key: its
+  format and that path never change. Newer copies fall back to it when `manifest.toml` is
+  missing or unreadable.
 
 A release, in order. "Patch" means bumping the last number (0.0.4 → 0.0.5).
 
@@ -31,9 +38,9 @@ A release, in order. "Patch" means bumping the last number (0.0.4 → 0.0.5).
    `cargo install cargo-about --locked --features cli`; `about.toml` lists the accepted
    licenses), builds with `--locked`, signs with Developer ID and the hardened runtime,
    notarizes and staples the app, then the DMG, and checks both with `spctl`, all in
-   `target/release/dist`. Only then does it move the DMG, its `.sha256` and
-   `releases/latest.toml` (the version and checksum every installed Kiled's updater reads) into
-   `releases/`; a failed run leaves the last release as it was. It fails unless Apple accepts
+   `target/release/dist`. Only then does it move the DMG, its `.sha256`,
+   `releases/manifest.toml` and `releases/latest.toml` (the version, checksum and DMG URL every
+   installed Kiled's updater reads) into `releases/`; a failed run leaves the last release as it was. It fails unless Apple accepts
    both. Notarization takes a few minutes; credentials are described at the top of the script.
 6. **Install it here**, from the DMG, as a user would get it:
    ```sh
@@ -45,7 +52,7 @@ A release, in order. "Patch" means bumping the last number (0.0.4 → 0.0.5).
    ```
    A running Kiled keeps its old code until it is quit and opened again.
 7. **Commit** on `main`, everything at once (version, lock, changelog, README, license notices,
-   DMG, sha256, `latest.toml`), as `Kiled x.y.z: <what changed, briefly>`, with a body listing
+   DMG, sha256, `manifest.toml`, `latest.toml`), as `Kiled x.y.z: <what changed, briefly>`, with a body listing
    the changes and the notarization result. Then tag it, so every release can be found and
    rebuilt later even though `releases/` only holds the last one:
    ```sh
@@ -64,7 +71,7 @@ A release, in order. "Patch" means bumping the last number (0.0.4 → 0.0.5).
 ## Bad release
 
 Installed copies only ever move to a *higher* version (`is_newer` in `update.rs`), so a bad
-release can't be taken back by restoring the previous DMG and `latest.toml`: copies that
+release can't be taken back by restoring the previous DMG and manifests: copies that
 already updated would stay on the bad one. Fix forward instead, with a new patch version:
 
 1. **Revert or fix on `main`**: `git revert <bad commits>` for the quickest safe release (never

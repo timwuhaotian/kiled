@@ -1,9 +1,11 @@
 #!/bin/sh
 # Builds Kiled, signs it with Developer ID, notarizes and staples it, and packs it in a DMG under
 # releases/, which git tracks (DESIGN.md §11). Run locally; CI never builds releases.
-# Usage: scripts/release.sh   → releases/Kiled-arm64.dmg (+ .sha256, latest.toml), replacing the last
-# release: downloads are always the latest, and the version is only for us (Info.plist, git
-# history) and for the updater in every installed Kiled, which reads latest.toml (DESIGN.md §13).
+# Usage: scripts/release.sh   → releases/Kiled-arm64.dmg (+ .sha256, manifest.toml, latest.toml),
+# replacing the last release: downloads are always the latest, and the version is only for us
+# (Info.plist, git history) and for the updater in every installed Kiled (DESIGN.md §13). Kiled
+# after 0.0.14 reads manifest.toml (version, sha256, the DMG's url) and falls back to latest.toml;
+# earlier copies read only latest.toml, whose two-key format must never change.
 # Everything is built and notarized in target/release/dist; releases/ changes only at the very
 # end, once Apple has accepted both the app and the DMG, so a failed run leaves the last release
 # intact.
@@ -101,13 +103,16 @@ xcrun stapler staple "$built"
 spctl --assess --type execute --verbose=2 "$app"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$built"
 (cd "$work" && shasum -a 256 "$(basename "$built")" > "$(basename "$built").sha256")
-printf 'version = "%s"\nsha256 = "%s"\n' "$version" "$(awk '{print $1}' "$built.sha256")" \
-  > "$work/latest.toml"
+sum="$(awk '{print $1}' "$built.sha256")"
+printf 'version = "%s"\nsha256 = "%s"\n' "$version" "$sum" > "$work/latest.toml"
+# The DMG's URL is the README's link for now; the field lets a later release move the DMG.
+printf 'version = "%s"\nsha256 = "%s"\nurl = "%s"\n' "$version" "$sum" "$link" > "$work/manifest.toml"
 
-# Accepted: only now does the release replace the last one. The manifest goes last, so it never
-# names a DMG that isn't there yet.
+# Accepted: only now does the release replace the last one. The manifests go last, so they never
+# name a DMG that isn't there yet.
 mkdir -p releases
 mv -f "$built" "$dmg"
 mv -f "$built.sha256" "$dmg.sha256"
+mv -f "$work/manifest.toml" releases/manifest.toml
 mv -f "$work/latest.toml" releases/latest.toml
 echo "$dmg ($version)"

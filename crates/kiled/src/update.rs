@@ -1,16 +1,17 @@
-//! Kiled updates itself (DESIGN.md §13). It reads `releases/latest.toml` on `main`; when that
-//! names a newer version, it downloads the DMG beside it, checks the checksum, the version,
+//! Kiled updates itself (DESIGN.md §13). It reads `releases/manifest.toml` on `main`, or
+//! `releases/latest.toml` where that is missing; when it names a newer version, it downloads the DMG beside it, checks the checksum, the version,
 //! the Developer ID team and Apple's notarization, and keeps the app from it until Kiled
 //! quits. Quitting then replaces the running bundle, so the next launch is the new version.
 
 use std::{
     ffi::OsStr,
     fs,
-    io::Read as _,
+    io::Read,
+    os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{App, AppContext as _, Global, MenuItem, actions};
@@ -29,8 +30,23 @@ actions!(update, [CheckForUpdates, RestartToUpdate]);
 /// so that route is never used.
 const MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/timwuhaotian/kiled/main/releases/latest.toml";
+/// Read first: it names the DMG, so a release can move it. Copies from before it read only
+/// `latest.toml`, whose format must therefore never change (`deny_unknown_fields`).
+const RELEASE_URL: &str =
+    "https://raw.githubusercontent.com/timwuhaotian/kiled/main/releases/manifest.toml";
 const DMG_URL: &str =
     "https://raw.githubusercontent.com/timwuhaotian/kiled/main/releases/Kiled-arm64.dmg";
+/// What every fetch may speak, redirects included: a redirect to `http:` or `file:` is refused.
+const HTTPS: &str = "=https";
+/// A manifest is two short lines; anything near this size isn't one.
+const MANIFEST_MAX: &str = "65536";
+/// The DMG is about 5 MB; the cap only stops a runaway or hostile download filling the disk.
+const DMG_MAX: &str = "268435456";
+/// The longest any helper (codesign, ditto, hdiutil…) may take before it is killed, so a hung
+/// one can't stall a check, or Kiled's quit, for ever.
+const DEADLINE: Duration = Duration::from_secs(120);
+/// `hdiutil attach` has no timeout of its own, and is the helper most likely to hang.
+const ATTACH_DEADLINE: Duration = Duration::from_secs(60);
 /// After launch, so the check never competes with reopening the session.
 const FIRST_CHECK: Duration = Duration::from_secs(5);
 /// An editor stays open for days; one wakeup in hours keeps idle CPU at zero (A13).
@@ -87,6 +103,39 @@ impl Manifest {
     }
 }
 
+/// `releases/manifest.toml`: `latest.toml`'s fields and, optionally, the DMG's `url`. Unknown
+/// keys are ignored, so later releases can add fields without breaking this copy.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Release {
+    pub version: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+impl Release {
+    /// # Errors
+    /// If `text` isn't a release manifest.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|err| format!("manifest.toml: {err}"))
+    }
+
+    /// The manifest to check against, and the DMG's URL (`DMG_URL` when it names none).
+    fn split(self) -> (Manifest, String) {
+        let url = self
+            .url
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| DMG_URL.to_owned());
+        (
+            Manifest {
+                version: self.version,
+                sha256: self.sha256,
+            },
+            url,
+        )
+    }
+}
+
 /// `major.minor.patch`, compared as numbers.
 fn parse_version(text: &str) -> Option<[u64; 3]> {
     let mut parts = text.trim().split('.').map(|part| part.parse().ok());
@@ -120,15 +169,62 @@ fn replaceable_bundle(exe: &Path) -> Result<PathBuf, &'static str> {
 
 /// Runs `program`; a failure is its stderr, else how it ended.
 fn run(program: &str, args: &[&OsStr]) -> Result<String, String> {
-    let output = Command::new(program)
+    run_for(program, args, DEADLINE)
+}
+
+/// [`run`], killing `program` if it hasn't finished within `deadline`.
+fn run_for(program: &str, args: &[&OsStr], deadline: Duration) -> Result<String, String> {
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|err| format!("{program}: {err}"))?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    // Drained on their own threads: a child that fills a pipe would otherwise block, and
+    // never exit, while this thread waits for it.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+    let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+    let status = wait_until(&mut child, Instant::now() + deadline).map_err(|err| {
+        let name = Path::new(program).file_name().unwrap_or_default().display();
+        format!("{name}: {err}")
+    })?;
+    // Both pipes are closed once it has exited (a helper of its own could keep one open, but
+    // none of these programs leave one behind).
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&stdout).trim().to_owned());
     }
-    Err(failure(program, output.status, &output.stderr))
+    Err(failure(program, status, &stderr))
+}
+
+/// Waits for `child` until `deadline`, then kills it.
+fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, String> {
+    let mut nap = Duration::from_millis(1);
+    loop {
+        if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
+            return Ok(status);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("didn't finish in time, so it was stopped".to_owned());
+        }
+        // Most helpers end within milliseconds; a slow one is polled less often.
+        std::thread::sleep(nap.min(deadline - now));
+        nap = (nap * 2).min(POLL);
+    }
 }
 
 fn failure(program: &str, status: ExitStatus, stderr: &[u8]) -> String {
@@ -160,11 +256,19 @@ fn content_length(headers: &str) -> Option<u64> {
 
 /// Downloads `url` to `to`, telling `progress` how much has arrived, by the file's size and
 /// the headers curl writes before the body.
-fn download(url: &str, to: &Path, version: &str, progress: &Progress) -> Result<(), String> {
+/// `protocols` is curl's `--proto` list: [`HTTPS`] but in tests.
+fn download(
+    url: &str,
+    to: &Path,
+    version: &str,
+    progress: &Progress,
+    protocols: &str,
+) -> Result<(), String> {
     const CURL: &str = "/usr/bin/curl";
     let headers = to.with_extension("headers");
     let mut curl = Command::new(CURL)
-        .args(["-fsSL", "--max-time", "900", "-D"])
+        .args(["-fsSL", "--max-time", "900", "--max-filesize", DMG_MAX])
+        .args(["--proto", protocols, "--proto-redir", protocols, "-D"])
         .arg(&headers)
         .arg("-o")
         .arg(to)
@@ -230,6 +334,18 @@ fn bundle_version(app: &Path) -> Result<String, String> {
     )
 }
 
+/// The designated requirement an update must meet: Kiled's identifier, signed with a
+/// Developer ID Application certificate (the intermediate and leaf OIDs Apple gives those)
+/// of `team`. The team alone would admit any other app or certificate type of that team.
+fn requirement(team: &str) -> String {
+    format!(
+        "=anchor apple generic and identifier \"dev.kil.editor\" \
+         and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+         and certificate leaf[subject.OU] = \"{team}\""
+    )
+}
+
 /// Checks that `app` is Kiled `version`, signed by `team` and notarized by Apple.
 fn verify(app: &Path, version: &str, team: &str) -> Result<(), String> {
     let shown = bundle_version(app).map_err(|err| {
@@ -240,8 +356,7 @@ fn verify(app: &Path, version: &str, team: &str) -> Result<(), String> {
             "The downloaded app is Kiled {shown}, not Kiled {version}. It wasn't installed; try again later."
         ));
     }
-    let requirement =
-        format!("=anchor apple generic and certificate leaf[subject.OU] = \"{team}\"");
+    let requirement = requirement(team);
     run(
         "/usr/bin/codesign",
         &[
@@ -271,21 +386,31 @@ fn verify(app: &Path, version: &str, team: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads the manifest at `url`.
-///
-/// # Errors
-/// If it can't be fetched or parsed.
-pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
-    let text = run(
+/// The text at `url`, over HTTPS only and at most [`MANIFEST_MAX`] bytes.
+fn fetch_text(url: &str) -> Result<String, String> {
+    run(
         "/usr/bin/curl",
         &[
             "-fsSL".as_ref(),
             "--max-time".as_ref(),
             "30".as_ref(),
+            "--max-filesize".as_ref(),
+            MANIFEST_MAX.as_ref(),
+            "--proto".as_ref(),
+            HTTPS.as_ref(),
+            "--proto-redir".as_ref(),
+            HTTPS.as_ref(),
             url.as_ref(),
         ],
     )
-    .map_err(|err| {
+}
+
+/// Reads the manifest at `url`.
+///
+/// # Errors
+/// If it can't be fetched or parsed.
+pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
+    let text = fetch_text(url).map_err(|err| {
         format!("Kiled couldn't check for updates. Check your internet connection, or try again later. ({err})")
     })?;
     Manifest::parse(&text).map_err(|err| {
@@ -293,8 +418,30 @@ pub fn fetch_manifest(url: &str) -> Result<Manifest, String> {
     })
 }
 
+/// The release to check against, and where its DMG is: from `manifest.toml` when it can be
+/// read, else from `latest.toml` and [`DMG_URL`], as every Kiled before it did.
+fn fetch_release() -> Result<(Manifest, String), String> {
+    match fetch_text(RELEASE_URL).and_then(|text| Release::parse(&text)) {
+        Ok(release) => Ok(release.split()),
+        Err(err) => {
+            log::info!("update check: {err}; reading latest.toml");
+            Ok((fetch_manifest(MANIFEST_URL)?, DMG_URL.to_owned()))
+        }
+    }
+}
+
+/// Creates `dir` and its parents, readable only by this user: another account on the Mac
+/// must not swap the app staged there.
+fn create_private(dir: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
 /// Downloads the DMG at `dmg_url` into `dir`, checks it against `manifest` and `team`, and
 /// returns the app copied out of it. An app staged earlier for the same version is reused.
+/// `protocols` is curl's `--proto` list for the download: [`HTTPS`] but in tests.
 ///
 /// # Errors
 /// If the download fails or any check does.
@@ -304,6 +451,7 @@ pub fn stage(
     dir: &Path,
     team: &str,
     progress: &Progress,
+    protocols: &str,
 ) -> Result<PathBuf, String> {
     let version = &manifest.version;
     let verifying = || {
@@ -319,11 +467,11 @@ pub fn stage(
         }
     }
     let _ = fs::remove_dir_all(dir);
-    fs::create_dir_all(dir).map_err(|err| {
+    create_private(dir).map_err(|err| {
         format!("Kiled couldn't create its update cache at {}. Check free disk space and folder permissions, then try again. ({err})", dir.display())
     })?;
     let dmg = dir.join("Kiled.dmg");
-    download(dmg_url, &dmg, version, progress).map_err(|err| {
+    download(dmg_url, &dmg, version, progress, protocols).map_err(|err| {
         format!("Kiled couldn't download the update. Check your internet connection, or try again later. ({err})")
     })?;
     verifying();
@@ -342,7 +490,7 @@ pub fn stage(
         return Err("The update download didn't match its checksum, so it wasn't installed. Check for updates again to retry the download.".to_owned());
     }
     let mount = dir.join("mnt");
-    run(
+    let attached = run_for(
         "/usr/bin/hdiutil",
         &[
             "attach".as_ref(),
@@ -354,13 +502,7 @@ pub fn stage(
             mount.as_os_str(),
             dmg.as_os_str(),
         ],
-    )
-    .map_err(|err| {
-        format!("Kiled couldn't open the update disk image, so it wasn't installed. Check for updates again to retry. ({err})")
-    })?;
-    let copied = run(
-        "/usr/bin/ditto",
-        &[mount.join("Kiled.app").as_os_str(), app.as_os_str()],
+        ATTACH_DEADLINE,
     );
     let detach = |force: bool| {
         let mut args = vec!["detach".as_ref(), "-quiet".as_ref(), mount.as_os_str()];
@@ -369,6 +511,19 @@ pub fn stage(
         }
         run("/usr/bin/hdiutil", &args)
     };
+    if let Err(err) = attached {
+        // Stopped at its deadline, it may still have mounted the image.
+        if mount.exists() {
+            let _ = detach(true);
+        }
+        return Err(format!(
+            "Kiled couldn't open the update disk image, so it wasn't installed. Check for updates again to retry. ({err})"
+        ));
+    }
+    let copied = run(
+        "/usr/bin/ditto",
+        &[mount.join("Kiled.app").as_os_str(), app.as_os_str()],
+    );
     if detach(false).is_err() {
         let _ = detach(true);
     }
@@ -384,11 +539,27 @@ pub fn stage(
 
 /// Replaces `bundle` with `staged`: copied in beside it, then two renames, so `bundle` is never
 /// missing or half-written, and a failure leaves the old app in place. The running app keeps
-/// the code it loaded.
+/// the code it loaded. `check` is run on the copy beside `bundle` before anything is renamed
+/// ([`verify`] outside tests): the staged app sat in the cache from download until quit, and
+/// only what is checked there is what gets installed.
 ///
 /// # Errors
-/// If the folder can't be written or a rename fails.
-pub fn install(staged: &Path, bundle: &Path) -> Result<(), String> {
+/// If the folder can't be written, the copy fails `check`, or a rename fails.
+pub fn install(
+    staged: &Path,
+    bundle: &Path,
+    check: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    install_with(staged, bundle, check, |from, to| fs::rename(from, to))
+}
+
+/// [`install`], with the rename to use, so tests can make one fail.
+fn install_with(
+    staged: &Path,
+    bundle: &Path,
+    check: impl FnOnce(&Path) -> Result<(), String>,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     let (Some(parent), Some(name)) = (bundle.parent(), bundle.file_name()) else {
         return Err(format!("{}: not an app", bundle.display()));
     };
@@ -399,13 +570,24 @@ pub fn install(staged: &Path, bundle: &Path) -> Result<(), String> {
         let _ = fs::remove_dir_all(leftover);
     }
     run("/usr/bin/ditto", &[staged.as_os_str(), new.as_os_str()])?;
-    if let Err(err) = fs::rename(bundle, &old) {
+    if let Err(err) = check(&new) {
+        let _ = fs::remove_dir_all(&new);
+        return Err(err);
+    }
+    if let Err(err) = rename(bundle, &old) {
         let _ = fs::remove_dir_all(&new);
         return Err(format!("{}: {err}", bundle.display()));
     }
-    if let Err(err) = fs::rename(&new, bundle) {
-        let _ = fs::rename(&old, bundle);
+    if let Err(err) = rename(&new, bundle) {
         let _ = fs::remove_dir_all(&new);
+        if let Err(back) = rename(&old, bundle) {
+            // Nothing is at `bundle` now: say where the app is, so it can be moved back.
+            return Err(format!(
+                "{}: {err}; putting the old app back failed too ({back}), so it is at {}",
+                bundle.display(),
+                old.display()
+            ));
+        }
         return Err(format!("{}: {err}", bundle.display()));
     }
     let _ = fs::remove_dir_all(&old);
@@ -437,6 +619,8 @@ struct Ready {
     version: String,
     app: PathBuf,
     bundle: PathBuf,
+    /// The running app's team, which the copy installed at quit is checked against again.
+    team: String,
 }
 
 enum Found {
@@ -453,16 +637,17 @@ fn find(current: &str, progress: &Progress) -> Result<Found, String> {
     let team = team_of(&bundle).ok_or(
         "This copy of Kiled isn't signed with a Developer ID and can't update itself. Install a signed release to enable updates.",
     )?;
-    let manifest = fetch_manifest(MANIFEST_URL)?;
+    let (manifest, dmg_url) = fetch_release()?;
     if !is_newer(&manifest.version, current) {
         return Ok(Found::UpToDate);
     }
     writable(bundle.parent().unwrap_or(&bundle))?;
-    let app = stage(&manifest, DMG_URL, &cache_dir()?, &team, progress)?;
+    let app = stage(&manifest, &dmg_url, &cache_dir()?, &team, progress, HTTPS)?;
     Ok(Found::Ready(Ready {
         version: manifest.version,
         app,
         bundle,
+        team,
     }))
 }
 
@@ -524,6 +709,12 @@ pub fn menu_item(cx: &App) -> MenuItem {
 /// Check for Updates…: a check whose progress and outcome the update window shows.
 pub fn check_now(cx: &mut App) {
     check(true, cx);
+}
+
+/// The updater's state without its timer or quit hook, for tests that run checks.
+#[cfg(test)]
+pub fn init_for_test(cx: &mut App) {
+    cx.set_global(Updater::default());
 }
 
 /// Restart to Update: quits as ⌘Q does, asking about unsaved files, then installs and opens
@@ -617,7 +808,9 @@ fn install_on_quit(cx: &mut App) {
             on_disk.unwrap_or_default(),
             ready.version
         );
-    } else if let Err(err) = install(&ready.app, &ready.bundle) {
+    } else if let Err(err) = install(&ready.app, &ready.bundle, |new| {
+        verify(new, &ready.version, &ready.team)
+    }) {
         log::error!("installing Kiled {}: {err}", ready.version);
         return;
     }
@@ -667,7 +860,7 @@ mod tests {
     fn the_release_urls_should_come_from_the_raw_host() {
         // github.com/<repo>/raw/<branch>/<file> answers 504 on GitHub's edge, so every
         // file Kiled fetches comes from raw.githubusercontent.com instead.
-        for url in [MANIFEST_URL, DMG_URL] {
+        for url in [MANIFEST_URL, RELEASE_URL, DMG_URL] {
             assert!(
                 url.starts_with("https://raw.githubusercontent.com/"),
                 "{url}"
@@ -706,6 +899,75 @@ mod tests {
             })
         );
         assert!(Manifest::parse("version = \"0.0.6\"\nurl = \"x\"\n").is_err());
+        // Installed copies parse latest.toml with exactly this type: a url there breaks them.
+        assert!(
+            Manifest::parse("version = \"0.0.6\"\nsha256 = \"ab\"\nurl = \"https://x\"\n").is_err()
+        );
+    }
+
+    #[test]
+    fn a_release_should_take_its_url_and_ignore_keys_it_does_not_know() {
+        let plain = Release::parse("version = \"0.0.6\"\nsha256 = \"ab\"\n").unwrap();
+        let moved = Release::parse(
+            "version = \"0.0.6\"\nsha256 = \"ab\"\nurl = \"https://example.com/K.dmg\"\nnotes = \"x\"\n\n[later]\nkey = 1\n",
+        )
+        .unwrap();
+        let manifest = Manifest {
+            version: "0.0.6".into(),
+            sha256: "ab".into(),
+        };
+        assert_eq!(
+            (plain.split(), moved.split()),
+            (
+                (manifest.clone(), DMG_URL.to_owned()),
+                (manifest, "https://example.com/K.dmg".to_owned())
+            )
+        );
+        assert!(Release::parse("version = \"0.0.6\"\n").is_err());
+    }
+
+    /// The release commit writes both manifests from one build: they must agree.
+    #[test]
+    fn the_committed_manifests_should_agree() {
+        let releases = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../releases");
+        let latest =
+            Manifest::parse(&fs::read_to_string(releases.join("latest.toml")).unwrap()).unwrap();
+        // Absent until the first release made by a release.sh that writes it.
+        let Ok(text) = fs::read_to_string(releases.join("manifest.toml")) else {
+            return;
+        };
+        let (manifest, url) = Release::parse(&text).unwrap().split();
+        assert_eq!((manifest, url.as_str()), (latest, DMG_URL));
+    }
+
+    #[test]
+    fn the_requirement_should_pin_kiled_and_a_developer_id_application_certificate() {
+        assert_eq!(
+            requirement("43VLF3KTFZ"),
+            "=anchor apple generic and identifier \"dev.kil.editor\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"43VLF3KTFZ\""
+        );
+    }
+
+    #[test]
+    fn a_helper_that_hangs_should_be_stopped_at_its_deadline() {
+        let started = Instant::now();
+        let hung = run_for("/bin/sleep", &["30".as_ref()], Duration::from_millis(200));
+        assert_eq!(
+            hung,
+            Err("sleep: didn't finish in time, so it was stopped".to_owned())
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_helper_with_more_output_than_a_pipe_holds_should_still_finish() {
+        let out = run_for(
+            "/bin/sh",
+            &["-c".as_ref(), "yes | head -c 300000".as_ref()],
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(out.len(), 299_999);
     }
 
     #[test]
@@ -743,6 +1005,9 @@ mod tests {
         );
     }
 
+    /// Tests download from the repository's own `releases/`.
+    const TEST_PROTOCOLS: &str = "=https,file";
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kiled-update-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -761,7 +1026,7 @@ mod tests {
         let (bundle, staged) = (dir.join("Apps/Kiled.app"), dir.join("cache/Kiled.app"));
         fake_app(&bundle, "old");
         fake_app(&staged, "new");
-        install(&staged, &bundle).unwrap();
+        install(&staged, &bundle, |_| Ok(())).unwrap();
         let mut left: Vec<_> = fs::read_dir(dir.join("Apps"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -784,11 +1049,99 @@ mod tests {
         let dir = scratch("missing");
         let bundle = dir.join("Kiled.app");
         fake_app(&bundle, "old");
-        assert!(install(&dir.join("nowhere/Kiled.app"), &bundle).is_err());
+        assert!(install(&dir.join("nowhere/Kiled.app"), &bundle, |_| Ok(())).is_err());
         assert_eq!(
             fs::read_to_string(bundle.join("Contents/MacOS/kiled")).unwrap(),
             "old"
         );
+    }
+
+    #[test]
+    fn install_should_refuse_a_copy_that_fails_its_check() {
+        let dir = scratch("refused");
+        let (bundle, staged) = (dir.join("Apps/Kiled.app"), dir.join("cache/Kiled.app"));
+        fake_app(&bundle, "old");
+        fake_app(&staged, "tampered");
+        let checked = std::cell::RefCell::new(None);
+        let refused = install(&staged, &bundle, |new| {
+            checked.replace(Some(
+                fs::read_to_string(new.join("Contents/MacOS/kiled")).unwrap(),
+            ));
+            Err("bad signature".to_owned())
+        });
+        let left: Vec<_> = fs::read_dir(dir.join("Apps"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            (
+                refused,
+                checked.into_inner().as_deref(),
+                fs::read_to_string(bundle.join("Contents/MacOS/kiled")).unwrap(),
+                left
+            ),
+            (
+                Err("bad signature".to_owned()),
+                // The copy beside the bundle is what's checked, not the cache's.
+                Some("tampered"),
+                "old".to_owned(),
+                vec![std::ffi::OsString::from("Kiled.app")]
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_rollback_should_say_where_the_old_app_is() {
+        let dir = scratch("rollback");
+        let (bundle, staged) = (dir.join("Apps/Kiled.app"), dir.join("cache/Kiled.app"));
+        fake_app(&bundle, "old");
+        fake_app(&staged, "new");
+        // Only the first rename, the old app aside, works.
+        let renames = std::cell::Cell::new(0);
+        let err = install_with(
+            &staged,
+            &bundle,
+            |_| Ok(()),
+            |from, to| {
+                renames.set(renames.get() + 1);
+                if renames.get() == 1 {
+                    fs::rename(from, to)
+                } else {
+                    Err(std::io::Error::other("disk gone"))
+                }
+            },
+        )
+        .unwrap_err();
+        let old = dir.join("Apps/.Kiled.app.old");
+        assert!(
+            err.ends_with(&format!("so it is at {}", old.display())),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(old.join("Contents/MacOS/kiled")).unwrap(),
+            "old"
+        );
+    }
+
+    #[test]
+    fn the_update_cache_should_be_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("private").join("Caches/dev.kil.editor/update");
+        create_private(&dir).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn downloads_should_refuse_anything_but_https() {
+        let dmg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../releases/Kiled-arm64.dmg");
+        let url = format!("file://{}", fs::canonicalize(&dmg).unwrap().display());
+        let to = scratch("https-only").join("Kiled.dmg");
+        let refused = download(&url, &to, "9.9.9", &Progress::default(), HTTPS);
+        assert!(refused.is_err_and(|err| err.starts_with("curl: (1)")));
+        assert!(!to.exists());
     }
 
     #[test]
@@ -798,7 +1151,7 @@ mod tests {
         let to = scratch("download").join("Kiled.dmg");
         let progress = Progress::default();
         let url = format!("file://{}", fs::canonicalize(&dmg).unwrap().display());
-        download(&url, &to, "9.9.9", &progress).unwrap();
+        download(&url, &to, "9.9.9", &progress, TEST_PROTOCOLS).unwrap();
         assert_eq!(
             (progress.step(), to.with_extension("headers").exists()),
             (
@@ -810,7 +1163,13 @@ mod tests {
                 false
             )
         );
-        let missing = download("file:///nowhere/Kiled.dmg", &to, "9.9.9", &progress);
+        let missing = download(
+            "file:///nowhere/Kiled.dmg",
+            &to,
+            "9.9.9",
+            &progress,
+            TEST_PROTOCOLS,
+        );
         assert!(missing.is_err_and(|err| err.starts_with("curl: ")));
     }
 
@@ -825,7 +1184,15 @@ mod tests {
         let dir = scratch("stage");
         let url = format!("file://{}", dmg.display());
         let progress = Progress::default();
-        let staged = stage(&manifest, &url, &dir, "43VLF3KTFZ", &progress).unwrap();
+        let staged = stage(
+            &manifest,
+            &url,
+            &dir,
+            "43VLF3KTFZ",
+            &progress,
+            TEST_PROTOCOLS,
+        )
+        .unwrap();
         assert!(staged.join("Contents/MacOS/kiled").is_file());
         assert_eq!(
             progress.step(),
@@ -834,6 +1201,21 @@ mod tests {
             }
         );
         assert!(verify(&staged, &manifest.version, "AAAAAAAAAA").is_err());
+
+        // Installing it checks the copy beside the bundle again: one changed in the cache
+        // after it was verified there is refused, and the installed app stays.
+        let bundle = dir.join("Apps/Kiled.app");
+        fake_app(&bundle, "old");
+        let check = |new: &Path| verify(new, &manifest.version, "43VLF3KTFZ");
+        fs::write(staged.join("Contents/Resources/planted"), "x").unwrap();
+        assert!(install(&staged, &bundle, check).is_err());
+        assert_eq!(
+            fs::read_to_string(bundle.join("Contents/MacOS/kiled")).unwrap(),
+            "old"
+        );
+        fs::remove_file(staged.join("Contents/Resources/planted")).unwrap();
+        install(&staged, &bundle, check).unwrap();
+        assert_eq!(bundle_version(&bundle), Ok(manifest.version.clone()));
         let _ = fs::remove_dir_all(&dir);
     }
 }
