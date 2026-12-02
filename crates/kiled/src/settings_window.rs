@@ -6,9 +6,9 @@ use std::collections::HashMap;
 
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, BoxShadow, ClickEvent, Context, Div, ElementId,
-    Entity, FocusHandle, Focusable, Hsla, KeyBinding, Keystroke, MouseButton, MouseDownEvent,
-    Pixels, ScrollHandle, SharedString, Stateful, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
+    Entity, FocusHandle, Focusable, Hsla, KeyBinding, KeyUpEvent, Keystroke, MouseButton,
+    MouseDownEvent, Pixels, ScrollHandle, SharedString, Stateful, Subscription, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, actions, canvas, div, point, prelude::*, px, size,
 };
 
 use crate::{
@@ -83,6 +83,9 @@ pub struct SettingsWindow {
     /// Swallows the Settings window's keypresses while recording, so `cmd-w` is read and
     /// not acted on.
     recorder: Option<Subscription>,
+    /// A key just ended recording: its release must not press the focused control, which
+    /// GPUI does on Enter and Space (and would start recording again).
+    swallow_key_click: bool,
     /// Last problem reading or writing a file.
     error: Option<SharedString>,
     /// Each control's focus, by element id: Tab and ⇧Tab walk them in the order drawn.
@@ -131,6 +134,7 @@ impl SettingsWindow {
             keys,
             recording: None,
             recorder: None,
+            swallow_key_click: false,
             error,
             controls: HashMap::new(),
             scroll: ScrollHandle::new(),
@@ -215,11 +219,16 @@ impl SettingsWindow {
                 .is_some()
             {
                 let keystroke = event.keystroke.clone();
-                if let Err(err) = settings.update(cx, |this, cx| this.recorded(&keystroke, cx)) {
-                    log::error!("recording a key: {err:#}");
-                }
+                let taken = settings
+                    .update(cx, |this, cx| this.recorded(&keystroke, cx))
+                    .unwrap_or_else(|err| {
+                        log::error!("recording a key: {err:#}");
+                        true
+                    });
                 // Only here: another window's keys (⌘S in an editor) still do their work.
-                cx.stop_propagation();
+                if taken {
+                    cx.stop_propagation();
+                }
             }
         }));
         cx.notify();
@@ -235,19 +244,25 @@ impl SettingsWindow {
         }
     }
 
-    /// A key arrived while recording.
-    fn recorded(&mut self, event: &Keystroke, cx: &mut Context<Self>) {
+    /// A key arrived while recording; false if it is to do its usual work instead.
+    fn recorded(&mut self, event: &Keystroke, cx: &mut Context<Self>) -> bool {
         let Some(command) = self.recording else {
-            return;
+            return false;
         };
         // A modifier on its own arrives as a keystroke of its own; the shortcut is the key
         // pressed with it.
         let Some(keys) = keymap::keystroke_of(event) else {
-            return;
+            return true;
         };
+        // Tab and ⇧Tab leave the key box, as they leave any control: not shortcuts.
+        if keys == "tab" || keys == "shift-tab" {
+            self.stop_recording(cx);
+            return false;
+        }
         if keys == "escape" {
             self.stop_recording(cx);
-            return;
+            self.swallow_key_click = true;
+            return true;
         }
         // A letter or symbol on its own (or with only ⇧) is typing, not a shortcut: bound,
         // it would stop that character from being typed. Keep listening for another.
@@ -260,10 +275,11 @@ impl SettingsWindow {
                 .into(),
             );
             cx.notify();
-            return;
+            return true;
         }
         self.recording = None;
         self.recorder = None;
+        self.swallow_key_click = true;
         let taken = self
             .keys
             .iter()
@@ -282,6 +298,17 @@ impl SettingsWindow {
                 cx.notify();
             }
             None => self.write_keymap(|text| keymap::rebind(text, command, &keys), cx),
+        }
+        true
+    }
+
+    /// Before a key's release reaches the focused control: Enter or Space released while
+    /// recording, or right after they ended it, was a key being recorded, not a press of
+    /// the control, so GPUI's keyboard click is stopped.
+    fn key_released(&mut self, window: &mut Window) {
+        let recorded = std::mem::take(&mut self.swallow_key_click);
+        if recorded || self.recording.is_some() {
+            window.prevent_default();
         }
     }
 
@@ -354,17 +381,31 @@ impl SettingsWindow {
             .track_focus(&focus)
             .when(focused, |element| element.shadow(focus_ring(c)))
             .when(focused && self.reveal_focus, |element| {
-                // Measures the control where it is drawn, then scrolls the body to it.
-                element.child(
-                    canvas(
-                        move |bounds, window, _| scroll_into_view(&scroll, bounds, window),
-                        |_, (), _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
+                element.child(revealer(scroll))
             })
     }
+
+    /// Moves focus from control `from` to control `to`, if `from` has it: for a control
+    /// about to go away.
+    fn refocus(&self, from: &str, to: &str, window: &mut Window) {
+        let focused = self
+            .controls
+            .get(from)
+            .is_some_and(|focus| focus.is_focused(window));
+        if focused && let Some(to) = self.controls.get(to) {
+            window.focus(to);
+        }
+    }
+}
+
+/// Measures the control it is drawn in, then scrolls the body to show it.
+fn revealer(scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| scroll_into_view(&scroll, bounds, window),
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .size_full()
 }
 
 /// The focus ring: the accent, just outside the control.
@@ -546,6 +587,17 @@ pub fn button(
     label: impl Into<SharedString>,
     c: Colors,
 ) -> Stateful<Div> {
+    inert_button(id, label, c)
+        .cursor_pointer()
+        .hover(|style| style.bg(c.hover))
+}
+
+/// A [`button`] drawn as one that does nothing now.
+fn inert_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    c: Colors,
+) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(24.))
@@ -557,8 +609,6 @@ pub fn button(
         .rounded_md()
         .border_1()
         .border_color(c.divider)
-        .cursor_pointer()
-        .hover(|style| style.bg(c.hover))
         .child(label.into())
 }
 
@@ -629,7 +679,11 @@ fn key_row(
     let keys_box = this.control(keys_box, format!("keys-{name}"), c, window, cx);
     let reset = button(ElementId::Name(format!("reset-{name}").into()), "Reset", c)
         .text_size(px(11.))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reset_key(command, cx)));
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            // Reset goes away once the keys are the defaults; focus stays in the row.
+            this.refocus(&format!("reset-{name}"), &format!("keys-{name}"), window);
+            this.reset_key(command, cx);
+        }));
     let reset = this.control(reset, format!("reset-{name}"), c, window, cx);
     div()
         .h(px(32.))
@@ -695,14 +749,20 @@ impl SettingsWindow {
             .collect();
         let custom = self.file.sidebar_opacity.is_some();
         let percent = (sidebar_opacity(&self.file) * 100.).round();
-        let reset = custom.then(|| {
-            let reset = button("sidebar-opacity-reset", "Reset", c)
-                .text_size(px(11.))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.unset("sidebar_opacity", cx);
-                }));
-            self.control(reset, "sidebar-opacity-reset", c, window, cx)
-        });
+        // Always there, inert at the theme's opacity: pressed from the keyboard, it keeps
+        // focus instead of vanishing with it.
+        let reset = if custom {
+            button("sidebar-opacity-reset", "Reset", c)
+        } else {
+            inert_button("sidebar-opacity-reset", "Reset", c).text_color(c.muted)
+        }
+        .text_size(px(11.))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if custom {
+                this.unset("sidebar_opacity", cx);
+            }
+        }));
+        let reset = self.control(reset, "sidebar-opacity-reset", c, window, cx);
         let stepper = stepper(
             self,
             "sidebar-opacity",
@@ -727,7 +787,7 @@ impl SettingsWindow {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .children(reset)
+                    .child(reset)
                     .child(stepper),
             ),
         ]
@@ -735,6 +795,8 @@ impl SettingsWindow {
 
     fn font_rows(&mut self, c: Colors, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let focused = self.font_family.focus_handle(cx).is_focused(window);
+        let reveal = focused && self.reveal_focus;
+        let scroll = self.scroll.clone();
         let font_size = stepper(
             self,
             "font-size",
@@ -759,7 +821,9 @@ impl SettingsWindow {
                     .border_1()
                     .border_color(if focused { c.accent } else { c.divider })
                     .bg(c.bg)
-                    .child(self.font_family.clone()),
+                    .child(self.font_family.clone())
+                    // Tab scrolls it into view as it does the other controls.
+                    .when(reveal, |field| field.child(revealer(scroll))),
             ),
             row(
                 "Font size",
@@ -935,6 +999,9 @@ impl Render for SettingsWindow {
             }))
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
                 this.move_focus(false, window, cx);
+            }))
+            .capture_key_up(cx.listener(|this, _: &KeyUpEvent, window, _| {
+                this.key_released(window);
             }))
             // A click on empty space ends a field edit (blur confirms it).
             .on_mouse_down(
@@ -1250,6 +1317,138 @@ mod tests {
                 this.stop_recording(cx);
             })
             .unwrap();
+    }
+
+    /// Releases `key`, as GPUI then clicks the focused control on Enter and Space.
+    fn release(settings: WindowHandle<SettingsWindow>, key: &str, cx: &mut TestAppContext) {
+        VisualTestContext::from_window(settings.into(), cx).simulate_event(gpui::KeyUpEvent {
+            keystroke: Keystroke::parse(key).unwrap(),
+        });
+    }
+
+    /// The first shortcut's key box focused from the keyboard, with `keys` as the bindings.
+    fn focus_first_key_box(
+        settings: WindowHandle<SettingsWindow>,
+        keys: Vec<(String, Command)>,
+        cx: &mut TestAppContext,
+    ) -> Command {
+        let command = Command::all().next().expect("a command");
+        settings.update(cx, |this, _, _| this.keys = keys).unwrap();
+        let id = format!("keys-{}", command.key());
+        assert!(tab_to(settings, &id, cx), "Tab never reached {id}");
+        command
+    }
+
+    #[gpui::test]
+    fn enter_ending_recording_should_not_start_it_again_on_release(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        let other = Command::all().last().expect("a command");
+        let command = focus_first_key_box(settings, vec![("enter".into(), other)], cx);
+        release(settings, "enter", cx);
+        assert_eq!(
+            settings.update(cx, |this, _, _| this.recording).unwrap(),
+            Some(command)
+        );
+        // Enter is the shortcut pressed (refused: it is taken); its release isn't a click.
+        cx.simulate_keystrokes(settings.into(), "enter");
+        release(settings, "enter", cx);
+        settings
+            .update(cx, |this, _, _| {
+                assert_eq!(this.recording, None);
+                assert!(this.error.is_some());
+            })
+            .unwrap();
+        // The next Enter presses the box again.
+        release(settings, "enter", cx);
+        settings
+            .update(cx, |this, _, cx| {
+                assert_eq!(this.recording, Some(command));
+                this.stop_recording(cx);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn space_while_recording_should_not_cancel_it_on_release(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        let command = focus_first_key_box(settings, keymap::resolve(None).0, cx);
+        release(settings, "space", cx);
+        cx.simulate_keystrokes(settings.into(), "space");
+        release(settings, "space", cx);
+        settings
+            .update(cx, |this, _, cx| {
+                assert_eq!(this.recording, Some(command));
+                assert!(this.error.is_some(), "Space alone is refused");
+                this.stop_recording(cx);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn tab_while_recording_should_stop_it_and_move_on(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        let other = Command::all().last().expect("a command");
+        // Bound elsewhere, so recording Tab would be refused rather than written.
+        let keys = vec![("tab".into(), other), ("shift-tab".into(), other)];
+        let command = focus_first_key_box(settings, keys, cx);
+        let id = format!("keys-{}", command.key());
+        let key_box_focused = |settings: WindowHandle<SettingsWindow>, cx: &mut TestAppContext| {
+            settings
+                .update(cx, |this, window, _| {
+                    this.controls[id.as_str()].is_focused(window)
+                })
+                .unwrap()
+        };
+        for key in ["tab", "shift-tab"] {
+            settings
+                .update(cx, |this, _, cx| this.record(command, cx))
+                .unwrap();
+            cx.simulate_keystrokes(settings.into(), key);
+            settings
+                .update(cx, |this, _, _| {
+                    assert_eq!((this.recording, this.error.clone()), (None, None));
+                })
+                .unwrap();
+            // Tab went past the box; ⇧Tab came back to it.
+            assert_eq!(key_box_focused(settings, cx), key == "shift-tab");
+        }
+    }
+
+    #[gpui::test]
+    fn the_sidebar_opacity_reset_should_stay_in_the_tab_order(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        settings
+            .update(cx, |this, _, cx| {
+                this.file.sidebar_opacity = None;
+                cx.notify();
+            })
+            .unwrap();
+        // At the theme's opacity it does nothing, but it is there to keep focus once pressed.
+        assert!(tab_to(settings, "sidebar-opacity-reset", cx));
+    }
+
+    #[gpui::test]
+    fn tab_to_the_font_field_should_scroll_it_into_view(cx: &mut TestAppContext) {
+        let settings = settings_window(cx);
+        assert!(tab_to(settings, "sidebar-opacity-more", cx));
+        settings
+            .update(cx, |this, _, _| {
+                let bottom = -this.scroll.max_offset().height;
+                this.scroll.set_offset(point(px(0.), bottom));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(settings.into(), "tab");
+        let (focused, offset, bottom) = settings
+            .update(cx, |this, window, cx| {
+                (
+                    this.font_family.focus_handle(cx).is_focused(window),
+                    this.scroll.offset().y,
+                    -this.scroll.max_offset().height,
+                )
+            })
+            .unwrap();
+        assert!(focused);
+        assert!(offset > bottom, "the font field was left off-screen");
     }
 
     #[gpui::test]

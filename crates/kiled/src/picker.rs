@@ -273,7 +273,8 @@ impl Picker {
         let query = cx.new(|cx| {
             let mut field = TextField::new("", window, cx)
                 .with_placeholder("Search files by name or path, > for commands, : for a line");
-            field.type_text(prefix, cx);
+            // Not typed: ⌘Z doesn't take the box's own prefix away.
+            field.start_with(prefix, cx);
             field
         });
         let subscriptions = vec![cx.subscribe_in(&query, window, Self::query_event)];
@@ -358,10 +359,8 @@ impl Picker {
 
     /// Starts over as the box `prefix` opens (`>`, `:` or nothing).
     pub fn reset(&mut self, prefix: &str, cx: &mut Context<Self>) {
-        self.query.update(cx, |field, cx| {
-            field.set_text("", cx);
-            field.type_text(prefix, cx);
-        });
+        self.query
+            .update(cx, |field, cx| field.start_with(prefix, cx));
         // The folder may have changed since it was listed.
         self.folder_listing = None;
         self.update_matches(cx);
@@ -600,12 +599,11 @@ impl Picker {
                     .cloned()
                 {
                     if is_dir {
-                        // A folder completes as typed, and the listing narrows to it.
+                        // A folder completes as typed, and the listing narrows to it; one
+                        // undo goes back to what was typed.
                         let done = format!("{}{}", prefix_of(&text), done);
-                        self.query.update(cx, |field, cx| {
-                            field.set_text("", cx);
-                            field.type_text(&done, cx);
-                        });
+                        self.query
+                            .update(cx, |field, cx| field.type_text(&done, cx));
                         None
                     } else {
                         Some(PickerEvent::Open(path))
@@ -1167,6 +1165,38 @@ mod tests {
                 vec![false, false]
             )
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The box's text after the Edit menu's Undo, sent to the focused query.
+    fn undone(picker: &Entity<Picker>, cx: &mut VisualTestContext) -> String {
+        let focus = picker.read_with(cx, Focusable::focus_handle);
+        cx.update(|window, _| window.focus(&focus));
+        cx.run_until_parked();
+        cx.dispatch_action(crate::editor::Undo);
+        picker.read_with(cx, |picker, cx| picker.query.read(cx).text().to_owned())
+    }
+
+    #[gpui::test]
+    fn undo_should_keep_the_prefix_the_box_opened_with(cx: &mut TestAppContext) {
+        let (picker, _, cx) = picker(">", Vec::new(), 1, cx);
+        assert_eq!(undone(&picker, cx), ">");
+        picker.update(cx, |picker, cx| picker.reset(":", cx));
+        assert_eq!(undone(&picker, cx), ":");
+    }
+
+    #[gpui::test]
+    fn undo_should_take_a_folder_completion_back_to_what_was_typed(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("kiled-complete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let typed = format!("{}/s", dir.to_string_lossy());
+        let (picker, _, cx) = picker("", Vec::new(), 1, cx);
+        type_query(&picker, &typed, cx);
+        picker.update(cx, Picker::confirm);
+        let completed = picker.read_with(cx, |picker, cx| picker.query.read(cx).text().to_owned());
+        assert!(completed.ends_with("/sub/"), "{completed}");
+        assert_eq!(undone(&picker, cx), typed);
         let _ = std::fs::remove_dir_all(dir);
     }
 

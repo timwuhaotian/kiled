@@ -317,6 +317,9 @@ struct UndoEntry {
     after: (usize, usize),
     kind: EditKind,
     at: Instant,
+    /// Nothing more joins this step: it is where an undo or redo landed, and typing there
+    /// coalescing into it would make the text before the undo unreachable.
+    sealed: bool,
 }
 
 /// The field's undo and redo, whole-text snapshots: a field holds one short line.
@@ -347,6 +350,7 @@ impl History {
                 .and_then(|typed| typed.chars().next_back())
                 .is_some_and(char::is_whitespace);
         if let Some(last) = self.undo.last_mut()
+            && !last.sealed
             && kind != EditKind::Other
             && last.kind == kind
             && last.after == (before.anchor, before.head)
@@ -362,6 +366,7 @@ impl History {
             after,
             kind,
             at: now,
+            sealed: false,
         });
         if self.undo.len() > UNDO_ENTRIES {
             self.undo.remove(0);
@@ -375,6 +380,7 @@ impl History {
         };
         self.redo.push(Snapshot::of(buffer));
         entry.before.restore(buffer);
+        self.seal();
         true
     }
 
@@ -388,9 +394,30 @@ impl History {
             after: (snapshot.anchor, snapshot.head),
             kind: EditKind::Other,
             at: Instant::now(),
+            sealed: true,
         });
         snapshot.restore(buffer);
         true
+    }
+
+    /// Ends the step on top, so the next edit is a step of its own.
+    fn seal(&mut self) {
+        if let Some(last) = self.undo.last_mut() {
+            last.sealed = true;
+        }
+    }
+}
+
+/// `text` without control characters: a field is one line, and a ⌃-key no binding took can
+/// arrive from the system as text (`\x1f`).
+fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(char::is_control) {
+        text.chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>()
+            .into()
+    } else {
+        text.into()
     }
 }
 
@@ -493,6 +520,13 @@ impl TextField {
         self.preedit_base = None;
         text.clone_into(&mut self.confirmed);
         cx.notify();
+    }
+
+    /// Replaces the text with the caret at its end, without emitting and without an undo
+    /// step: what a box opens with (the palette's `>`), which undo can't take away.
+    pub fn start_with(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.set_text(text, cx);
+        self.buffer.move_to(text.len(), false);
     }
 
     /// Replaces the text with the caret at its end, as if typed: emits `Changed`.
@@ -747,8 +781,13 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let typed = printable(text);
+        // Only control characters: nothing typed, and the selection stays.
+        if typed.is_empty() && !text.is_empty() {
+            return;
+        }
         let range = range.map(|range| self.buffer.range_from_utf16(&range));
-        self.edit(EditKind::Typing, cx, |buffer| buffer.replace(range, text));
+        self.edit(EditKind::Typing, cx, |buffer| buffer.replace(range, &typed));
     }
 
     fn replace_and_mark_text_in_range(
@@ -759,8 +798,18 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let marked = printable(text);
+        if marked.is_empty() && !text.is_empty() {
+            return;
+        }
+        // The IME's selection counts the text as sent; dropped characters shift it.
+        let selected = if marked.len() == text.len() {
+            selected.map(|sel| byte_offset(text, sel.start)..byte_offset(text, sel.end))
+        } else {
+            None
+        };
+        let text = marked.as_ref();
         let range = range.map(|range| self.buffer.range_from_utf16(&range));
-        let selected = selected.map(|sel| byte_offset(text, sel.start)..byte_offset(text, sel.end));
         if self.buffer.marked.is_none() {
             self.preedit_base = Some(Snapshot::of(&self.buffer));
         }
@@ -1168,6 +1217,49 @@ mod tests {
         assert_eq!(text_of(window, cx), "");
         cx.simulate_keystrokes(window.into(), "cmd-shift-z");
         assert_eq!(text_of(window, cx), "abc");
+    }
+
+    #[gpui::test]
+    fn typing_right_after_an_undo_should_be_a_step_of_its_own(cx: &mut gpui::TestAppContext) {
+        let window = field_window("", cx);
+        cx.simulate_input(window.into(), "ab");
+        cx.simulate_keystrokes(window.into(), "backspace cmd-z");
+        assert_eq!(text_of(window, cx), "ab");
+        // Within the coalescing pause, at the caret the typing run ended on.
+        cx.simulate_input(window.into(), "c");
+        cx.simulate_keystrokes(window.into(), "cmd-z");
+        assert_eq!(text_of(window, cx), "ab");
+    }
+
+    #[gpui::test]
+    fn control_characters_should_not_be_typed(cx: &mut gpui::TestAppContext) {
+        let window = field_window("ab", cx);
+        window
+            .update(cx, |field, window, cx| {
+                // An unbound ⌃-key, as the system may send it: the selection stays.
+                field.replace_text_in_range(None, "\u{1f}", window, cx);
+                assert_eq!(field.buffer.selection(), 0..2);
+                field.select_all(cx);
+                field.replace_text_in_range(None, "x\ty\u{7f}", window, cx);
+                field.replace_and_mark_text_in_range(None, "\u{1f}", None, window, cx);
+                field.replace_and_mark_text_in_range(None, "z\u{1}", None, window, cx);
+                field.unmark_text(window, cx);
+            })
+            .unwrap();
+        assert_eq!(text_of(window, cx), "xyz");
+    }
+
+    #[gpui::test]
+    fn start_with_should_not_be_undoable(cx: &mut gpui::TestAppContext) {
+        let window = field_window("", cx);
+        window
+            .update(cx, |field, _, cx| field.start_with(">", cx))
+            .unwrap();
+        cx.simulate_input(window.into(), "a");
+        cx.simulate_keystrokes(window.into(), "cmd-z");
+        assert_eq!(text_of(window, cx), ">");
+        cx.simulate_keystrokes(window.into(), "cmd-z");
+        assert_eq!(text_of(window, cx), ">");
     }
 
     #[gpui::test]
