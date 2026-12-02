@@ -718,11 +718,20 @@ fn tree_row(
             },
         )
         .on_click(move |event: &ClickEvent, _, cx| {
-            // Its release ends the control-click that opened the menu.
-            if !event.modifiers().control {
+            if !is_control_click(event) {
                 click_tree.update(cx, |tree, cx| tree.activate(index, cx));
             }
         })
+}
+
+/// A control-click: the Mac's right-click, which opened a menu on its press, so its release
+/// isn't a click too. By the press's modifiers, since Control may be let go before the
+/// button.
+pub(crate) fn is_control_click(event: &ClickEvent) -> bool {
+    match event {
+        ClickEvent::Mouse(click) => click.down.modifiers.control || click.up.modifiers.control,
+        ClickEvent::Keyboard(_) => false,
+    }
 }
 
 /// A row's name, or the field it is being (re)named in.

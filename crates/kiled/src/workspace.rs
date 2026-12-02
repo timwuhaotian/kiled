@@ -29,7 +29,7 @@ use kiled_core::{
 use crate::{
     config,
     editor::{BLINK_INTERVAL, Editor, EditorEvent},
-    file_tree::{FileTree, TreeEvent},
+    file_tree::{self, FileTree, TreeEvent},
     keymap::{self, Command},
     lsp::{Lsp, LspEvent},
     picker::{Files, Picker, PickerEvent},
@@ -474,7 +474,8 @@ impl Workspace {
         for file in &launch.files {
             if let Some(editor) = this.open_path(&file.path, false, window, cx) {
                 editor.update(cx, |editor, cx| {
-                    editor.go_to_line(file.line.max(1), Some(file.column.max(1)), cx);
+                    // Back where it was left: not a jump to go back from.
+                    editor.place_at_line(file.line.max(1), Some(file.column.max(1)), cx);
                 });
             }
         }
@@ -1220,14 +1221,13 @@ impl Workspace {
             return;
         };
         if as_new {
-            let folder = self.folder.clone();
             let target = editor.downgrade();
             let directory = editor
                 .read(cx)
                 .path()
                 .and_then(Path::parent)
                 .map(Path::to_owned)
-                .or(folder.clone())
+                .or_else(|| self.folder.clone())
                 .unwrap_or_else(home);
             let name = save_as_name(editor.read(cx));
             let chosen = cx.prompt_for_new_path(&directory, Some(&name));
@@ -1235,13 +1235,12 @@ impl Workspace {
                 let Ok(Ok(Some(path))) = chosen.await else {
                     return;
                 };
-                if !take_over_path(&this, target.entity_id(), &path, cx).await {
+                let Some(target) = target.upgrade() else {
                     return;
-                }
+                };
+                let saved = save_as(&this, &target, path, cx).await;
                 let _ = this.update(cx, |this, cx| {
-                    let saved =
-                        target.update(cx, |editor, cx| editor.save_as(path, folder.as_deref(), cx));
-                    if let Ok(Err(err)) = saved {
+                    if let Some(Err(err)) = saved {
                         this.push_notice(err, Level::Error, cx);
                     }
                     this.tree.update(cx, FileTree::refresh);
@@ -1366,6 +1365,14 @@ impl Workspace {
             && menu.highlighted != Some(index)
         {
             menu.highlighted = Some(index);
+            cx.notify();
+        }
+    }
+
+    fn unhighlight_context_menu(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.context_menu
+            && menu.highlighted.take().is_some()
+        {
             cx.notify();
         }
     }
@@ -1661,21 +1668,24 @@ impl Workspace {
         }
     }
 
-    /// Restart Language Server: the server of the file in front (by the name the status
-    /// bar shows), or every server when that file's language has none, say one that was
-    /// just installed or configured, or that is stuck.
+    /// Restart Language Server: the one serving the file in front (for one that is stuck),
+    /// or, with no file open, every server, there being no other way to reach them.
     fn restart_language_server(&mut self, cx: &mut Context<Self>) {
-        let settings = cx.global::<Settings>();
-        let name = self
-            .active_editor()
-            .and_then(|editor| editor.read(cx).language())
-            .and_then(|language| {
-                language
-                    .servers()
-                    .find(|server| !settings.servers.get(server.name).is_some_and(Vec::is_empty))
-            })
-            .map(|server| server.name);
-        self.lsp.update(cx, |lsp, cx| lsp.restart(name, cx));
+        let Some(editor) = self.active_editor() else {
+            self.lsp.update(cx, |lsp, cx| lsp.restart(None, cx));
+            return;
+        };
+        let editor = editor.read(cx);
+        if let Some(id) = editor.server {
+            self.lsp.update(cx, |lsp, cx| lsp.restart_id(id, cx));
+        } else {
+            let name = file_name_of(editor);
+            self.push_notice(
+                format!("No language server is running for {name}."),
+                Level::Info,
+                cx,
+            );
+        }
     }
 
     // ── session ───────────────────────────────────────────────────────────────────────
@@ -2251,13 +2261,12 @@ async fn save_editor(
         let Ok(Ok(Some(path))) = chosen.await else {
             return false;
         };
-        if !take_over_path(this, editor.entity_id(), &path, cx).await {
+        let Some(saved) = save_as(this, editor, path, cx).await else {
             return false;
-        }
-        let saved = editor.update(cx, |editor, cx| editor.save_as(path, folder.as_deref(), cx));
+        };
         // A new file: the explorer lists it.
         let _ = this.update(cx, |this, cx| this.tree.update(cx, FileTree::refresh));
-        return report(this, saved, cx);
+        return report(this, Ok(saved), cx);
     }
     if changed {
         let detail = format!(
@@ -2287,56 +2296,65 @@ async fn save_editor(
     report(this, saved, cx)
 }
 
-/// Save As onto a file open in another tab: two editors on one file would overwrite each
-/// other's saves, and open one document twice in its language server. A clean tab there
-/// just closes; one with unsaved changes asks first. `false`: the user cancelled.
-async fn take_over_path(
+/// Save As of `editor` to `path`. `None`: the user cancelled, or the window is gone.
+///
+/// A file open in another tab there gives way: two editors on one file would overwrite each
+/// other's saves, and open one document twice in its language server. A clean tab just
+/// closes; one with unsaved changes asks first. That tab goes only once the save is done:
+/// if writing fails, it stays, changes and all.
+async fn save_as(
     this: &WeakEntity<Workspace>,
-    saving: EntityId,
-    path: &Path,
+    editor: &Entity<Editor>,
+    path: PathBuf,
     cx: &mut AsyncWindowContext,
-) -> bool {
-    let Ok(other) = this.read_with(cx, |this, cx| {
-        this.editor_for_except(path, Some(saving), cx).map(|index| {
-            let editor = &this.editors[index];
-            (
-                editor.entity_id(),
-                editor.read(cx).is_dirty(),
-                editor.read(cx).title(),
-            )
+) -> Option<Result<(), String>> {
+    let saving = editor.entity_id();
+    let (other, folder) = this
+        .read_with(cx, |this, cx| {
+            let other = this
+                .editor_for_except(&path, Some(saving), cx)
+                .map(|index| this.editors[index].clone());
+            (other, this.folder.clone())
         })
-    }) else {
-        return false;
-    };
-    let Some((other, dirty, name)) = other else {
-        return true;
-    };
-    if dirty {
-        let Ok(answer) = cx.update(|window, cx| {
-            window.prompt(
-                PromptLevel::Warning,
-                &format!("{name} is open in another tab with unsaved changes."),
-                Some("Replacing it closes that tab, and its changes are lost."),
-                &["Replace", "Cancel"],
-                cx,
-            )
-        }) else {
-            return false;
-        };
-        if !matches!(answer.await, Ok(0)) {
-            return false;
+        .ok()?;
+    if let Some(other) = &other {
+        let (dirty, name) = other
+            .read_with(cx, |other, _| (other.is_dirty(), other.title()))
+            .ok()?;
+        if dirty {
+            let answer = cx
+                .update(|window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        &format!("{name} is open in another tab with unsaved changes."),
+                        Some("Replacing it closes that tab, and its changes are lost."),
+                        &["Replace", "Cancel"],
+                        cx,
+                    )
+                })
+                .ok()?;
+            if !matches!(answer.await, Ok(0)) {
+                return None;
+            }
         }
+        // Its server hears the file close before the saved editor opens it there.
+        other.update(cx, Editor::detach_server).ok()?;
     }
-    this.update_in(cx, |this, window, cx| {
-        if let Some(index) = this
-            .editors
-            .iter()
-            .position(|editor| editor.entity_id() == other)
-        {
-            this.remove_editor(index, window, cx);
-        }
-    })
-    .is_ok()
+    let saved = editor
+        .update(cx, |editor, cx| editor.save_as(path, folder.as_deref(), cx))
+        .ok();
+    if let Some(other) = other {
+        let _ = this.update_in(cx, |this, window, cx| {
+            if matches!(saved, Some(Ok(()))) {
+                if let Some(index) = this.editors.iter().position(|open| *open == other) {
+                    this.remove_editor(index, window, cx);
+                }
+            } else {
+                other.update(cx, |other, cx| other.attach_server(folder.as_deref(), cx));
+            }
+        });
+    }
+    saved
 }
 
 fn report(
@@ -2910,8 +2928,7 @@ impl Workspace {
                 }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                // Its release ends the control-click that opened the menu.
-                if !event.modifiers().control {
+                if !file_tree::is_control_click(event) {
                     this.activate(index, window, cx);
                 }
             }))
@@ -3087,6 +3104,9 @@ impl Workspace {
                 .bottom_0()
                 .key_context("ContextMenu")
                 .track_focus(&self.context_menu_focus)
+                // Nothing under the menu sees the pointer: not hover, and not the release of
+                // the control-click that opened it.
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.hide_context_menu(window, cx)),
@@ -3233,6 +3253,12 @@ fn context_menu_popover(menu: &ContextMenu, cx: &mut Context<Workspace>) -> AnyE
         .bg(colors.bg)
         .shadow_lg()
         .text_size(px(12.5))
+        // The pointer leaving takes the highlight with it: Enter then runs nothing it left.
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if !hovered {
+                this.unhighlight_context_menu(cx);
+            }
+        }))
         // Clicks land on the rows, not on the dismiss layer behind the menu.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -4856,6 +4882,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_control_click_let_go_of_control_first_should_not_switch_tabs(cx: &mut TestAppContext) {
+        let dir = scratch("tab-ctrl-release");
+        let (workspace, cx) = workspace(two_files(&dir), cx);
+        workspace.update_in(cx, |this, window, cx| this.activate(1, window, cx));
+        let tab = gpui::point(px(TRAFFIC_LIGHTS + 20.), px(TOP_BAR / 2.));
+        cx.simulate_mouse_down(tab, MouseButton::Left, gpui::Modifiers::control());
+        cx.simulate_mouse_up(tab, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let (active, open) =
+            workspace.read_with(cx, |this, _| (this.active, this.context_menu.is_some()));
+        assert_eq!((active, open), (Some(1), true));
+    }
+
+    #[gpui::test]
+    fn the_pointer_leaving_the_menu_should_take_the_highlight(cx: &mut TestAppContext) {
+        let dir = scratch("menu-leave");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        right_click_tab(cx, gpui::Modifiers::none(), MouseButton::Right);
+        let row = cx.debug_bounds("context-menu-item-4").unwrap();
+        cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let hovered = highlighted(&workspace, cx);
+        let menu = cx.debug_bounds("context-menu").unwrap();
+        let outside = gpui::point(menu.right() + px(40.), menu.bottom() + px(40.));
+        cx.simulate_mouse_move(outside, None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let left = highlighted(&workspace, cx);
+        // Enter with nothing highlighted closes the menu, closing no tab.
+        cx.simulate_keystrokes("enter");
+        let tabs = workspace.read_with(cx, |this, _| this.editors.len());
+        assert_eq!((hovered, left, tabs), (Some(4), None, 1));
+    }
+
+    #[gpui::test]
     fn a_control_click_on_a_tab_should_open_its_menu(cx: &mut TestAppContext) {
         let dir = scratch("tab-ctrl-click");
         let (workspace, cx) = workspace(one_file(&dir), cx);
@@ -4951,6 +5011,56 @@ mod tests {
         assert_eq!(
             (asked, paths, written.as_str()),
             (false, vec![Some(dir.join("notes.txt"))], "mine other\n")
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_save_as_onto_an_unsaved_open_file_should_keep_its_tab(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("save-as-fails");
+        let (workspace, cx) = workspace(two_files(&dir), cx);
+        workspace.update_in(cx, |this, window, cx| this.activate(0, window, cx));
+        cx.simulate_input("theirs ");
+        // Nothing can be written there now.
+        let lock = |mode| {
+            for path in [dir.join("notes.txt"), dir.clone()] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        lock(0o555);
+        let (asked, paths) = save_as_onto(&workspace, dir.join("notes.txt"), Some("Replace"), cx);
+        lock(0o755);
+        let theirs = workspace.read_with(cx, |this, cx| {
+            let editor = this.editors[0].read(cx);
+            (editor.document().rope().to_string(), editor.is_dirty())
+        });
+        assert_eq!(
+            (asked, paths, theirs),
+            (
+                true,
+                vec![Some(dir.join("notes.txt")), Some(dir.join("other.txt"))],
+                ("theirs hello\n".to_owned(), true)
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn reopening_the_last_session_should_leave_nothing_to_go_back_to(cx: &mut TestAppContext) {
+        let dir = scratch("restore-back");
+        let (workspace, cx) = workspace(two_files(&dir), cx);
+        let back = cx.update(|window, cx| window.is_action_available(&GoBack, cx));
+        drop(workspace);
+        assert!(!back);
+    }
+
+    #[gpui::test]
+    fn restart_language_server_with_none_for_the_file_should_say_so(cx: &mut TestAppContext) {
+        let dir = scratch("restart-none");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        cx.dispatch_action(RestartLanguageServer);
+        assert_eq!(
+            notice_texts(&workspace, cx),
+            ["No language server is running for notes.txt."]
         );
     }
 

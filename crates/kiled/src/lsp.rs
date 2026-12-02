@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures::{
@@ -39,6 +39,10 @@ pub type ServerId = usize;
 
 /// How long a server has to answer `initialize` before it is given up on.
 const INITIALIZE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a dead server is left before the window coming back tries it again: switching
+/// windows back and forth shouldn't start a missing server's lookup each time.
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// What the servers say that the window shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +87,8 @@ struct Server {
     progress: BTreeMap<String, String>,
     /// Reads what the server sends; dropped with the server.
     events_task: Option<Task<()>>,
+    /// When [`Lsp::retry_dead`] last tried it.
+    last_retry: Option<Instant>,
 }
 
 pub struct Lsp {
@@ -191,6 +197,7 @@ impl Lsp {
                 docs: Vec::new(),
                 progress: BTreeMap::new(),
                 events_task: None,
+                last_retry: None,
             });
             let index = self.servers.len() - 1;
             if self.path.is_some() {
@@ -255,11 +262,29 @@ impl Lsp {
         cx.notify();
     }
 
+    /// Restarts server `id`: the one serving the file in front.
+    pub fn restart_id(&mut self, id: ServerId, cx: &mut Context<Self>) {
+        if let Some(index) = self.index(id) {
+            self.revive(index, cx);
+            cx.notify();
+        }
+    }
+
     /// Tries again every server that crashed or wasn't found (for a window coming back to
-    /// the front: the user may have installed one meanwhile).
+    /// the front: the user may have installed one meanwhile). One with no files open is
+    /// left be, and each is tried at most once per [`RETRY_INTERVAL`].
     pub fn retry_dead(&mut self, cx: &mut Context<Self>) {
+        self.retry_dead_at(Instant::now(), cx);
+    }
+
+    fn retry_dead_at(&mut self, now: Instant, cx: &mut Context<Self>) {
         for index in 0..self.servers.len() {
-            if self.servers[index].is_dead() {
+            let server = &mut self.servers[index];
+            let due = server
+                .last_retry
+                .is_none_or(|last| now.saturating_duration_since(last) >= RETRY_INTERVAL);
+            if server.is_dead() && !server.docs.is_empty() && due {
+                server.last_retry = Some(now);
                 self.revive(index, cx);
             }
         }
@@ -669,6 +694,7 @@ mod tests {
                 docs: Vec::new(),
                 progress: BTreeMap::new(),
                 events_task: None,
+                last_retry: None,
             });
             lsp
         })
@@ -862,6 +888,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_dead_server_should_be_retried_only_with_files_open_and_not_too_often(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, editor, lsp, cx) = toml_editor("retry-throttle", cx);
+        attach(&lsp, &editor, &dir.join("a.toml"), &dir, cx).unwrap();
+        // A second, missing one with no file open any more.
+        lsp.update(cx, |lsp, _| {
+            let mut unused = running_server(9, &editor, TextSync::Full);
+            unused.state = State::Missing("not found".into());
+            unused.docs.clear();
+            lsp.servers.push(unused);
+        });
+        let starts = |lsp: &gpui::Entity<Lsp>, cx: &mut gpui::VisualTestContext| {
+            lsp.read_with(cx, |lsp, _| {
+                (lsp.servers[0].generation, lsp.servers[1].generation)
+            })
+        };
+        let now = Instant::now();
+        let mut seen = vec![starts(&lsp, cx)];
+        for later in [0, 10, RETRY_INTERVAL.as_secs() + 1] {
+            lsp.update(cx, |lsp, cx| {
+                lsp.retry_dead_at(now + Duration::from_secs(later), cx);
+            });
+            seen.push(starts(&lsp, cx));
+        }
+        assert_eq!(seen, [(1, 1), (2, 1), (2, 1), (3, 1)]);
+    }
+
+    #[gpui::test]
+    fn restarting_by_id_should_restart_only_that_server(cx: &mut TestAppContext) {
+        let (_dir, editor, lsp, cx) = toml_editor("restart-id", cx);
+        lsp.update(cx, |lsp, _| {
+            lsp.servers.push(running_server(7, &editor, TextSync::Full));
+            lsp.servers.push(running_server(8, &editor, TextSync::Full));
+        });
+        lsp.update(cx, |lsp, cx| lsp.restart_id(8, cx));
+        let generations = lsp.read_with(cx, |lsp, _| {
+            lsp.servers
+                .iter()
+                .map(|server| server.generation)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(generations, [1, 2]);
+    }
+
+    #[gpui::test]
     fn diagnostics_should_reach_a_file_however_its_uri_is_spelled(cx: &mut TestAppContext) {
         let (_dir, editor, lsp, cx) = toml_editor("uri", cx);
         lsp.update(cx, |lsp, _| {
@@ -878,6 +950,7 @@ mod tests {
                 docs: vec![(editor.downgrade(), protocol::uri_of(Path::new("/a+b/x.rs")))],
                 progress: BTreeMap::new(),
                 events_task: None,
+                last_retry: None,
             });
         });
         let range = json!({"start": {"line": 0, "character": 0},
@@ -922,6 +995,7 @@ mod tests {
             docs: vec![(editor.downgrade(), protocol::uri_of(Path::new("/x/a.toml")))],
             progress: BTreeMap::new(),
             events_task: None,
+            last_retry: None,
         }
     }
 
@@ -996,7 +1070,7 @@ done
             lsp.request_with(7, "textDocument/completion", json!({}), Duration::MAX)
         });
         let _ = futures::executor::block_on(request.unwrap());
-        let sent: Vec<String> = std::fs::read_to_string(&log)
+        let sent: Vec<(String, String)> = std::fs::read_to_string(&log)
             .unwrap()
             .lines()
             .map(|line| {
@@ -1010,22 +1084,36 @@ done
                             .collect::<Vec<_>>()
                             .join("|")
                     });
-                format!(
-                    "{} {}",
-                    message["method"].as_str().unwrap(),
-                    changes.unwrap_or_default()
+                let uri = message["params"]["textDocument"]["uri"]
+                    .as_str()
+                    .unwrap_or_default();
+                (
+                    format!("{} {uri}", message["method"].as_str().unwrap()),
+                    changes.unwrap_or_default(),
                 )
             })
             .collect();
         client.shutdown();
+        let texts = |uri: &str| -> Vec<&str> {
+            let method = format!("textDocument/didChange {uri}");
+            sent.iter()
+                .filter(|(sent, _)| *sent == method)
+                .map(|(_, text)| text.as_str())
+                .collect()
+        };
+        // The whole-text server may be sent an earlier text too, should the test machine
+        // pause between the edits: the last, in order, is what has to come before the
+        // request.
+        let whole = texts("file:///x/a.toml");
+        assert!(
+            whole.last() == Some(&"abc")
+                && whole.windows(2).all(|pair| pair[0].len() < pair[1].len()),
+            "{whole:?}"
+        );
+        assert_eq!(texts("file:///x/b.toml"), ["a", "b"]);
         assert_eq!(
-            sent,
-            [
-                "textDocument/didChange abc",
-                "textDocument/didChange a",
-                "textDocument/didChange b",
-                "textDocument/completion "
-            ]
+            sent.last().map(|(method, _)| method.as_str()),
+            Some("textDocument/completion ")
         );
     }
 

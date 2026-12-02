@@ -1143,8 +1143,18 @@ impl Editor {
         self.select_and_center(range, cx);
     }
 
-    /// Goes to line `line` (1-based), at `column` if given.
+    /// Goes to line `line` (1-based), at `column` if given: a jump, which Go Back returns
+    /// from.
     pub fn go_to_line(&mut self, line: usize, column: Option<usize>, cx: &mut Context<Self>) {
+        let from = self.doc.selections().primary().head;
+        self.place_at_line(line, column, cx);
+        cx.emit(EditorEvent::Jumped(from));
+    }
+
+    /// Puts the cursor on line `line` (1-based), at `column` if given, and centers it, without
+    /// it counting as a jump: for a file reopened where it was left, not a place to go back
+    /// from.
+    pub fn place_at_line(&mut self, line: usize, column: Option<usize>, cx: &mut Context<Self>) {
         let rope = self.doc.rope();
         let line = line.saturating_sub(1).min(rope.len_lines() - 1);
         let start = rope.line_to_char(line);
@@ -1152,9 +1162,7 @@ impl Editor {
             Some(column) => (start + column.saturating_sub(1)).min(text::line_end(rope, line)),
             None => movement::home(rope, start).max(start),
         };
-        let from = self.doc.selections().primary().head;
         self.select_and_center(offset..offset, cx);
-        cx.emit(EditorEvent::Jumped(from));
     }
 
     /// Where the primary cursor is, in 1-based character columns, as the status bar shows
@@ -1756,6 +1764,13 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         let composed = self.doc.marked().is_some();
+        let typed_text = typeable(text);
+        // Only control characters: a shortcut nothing handled, not an edit (a range it
+        // would replace stays).
+        if typed_text.is_empty() && !text.is_empty() && !composed {
+            return;
+        }
+        let text = typed_text.as_ref();
         if composed {
             // The composition ends: its preedit goes, and what it produced is typed.
             self.doc.cancel_marked();
@@ -1787,6 +1802,8 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let text = typeable(text);
+        let text = text.as_ref();
         let rope = self.doc.rope();
         let range = range.map(|range| chars_from_utf16(rope, &range));
         let selected = selected.map(|selected| {
@@ -1835,6 +1852,17 @@ impl EntityInputHandler for Editor {
 }
 
 /// A UTF-16 range of the whole text (as the IME counts) as chars, clamped and ordered.
+/// `text` without the control characters an unhandled shortcut can arrive as (Ctrl-- comes
+/// in as `insertText` of U+001F, say): only tab and newline are typed.
+fn typeable(text: &str) -> std::borrow::Cow<'_, str> {
+    let keep = |ch: &char| !ch.is_control() || matches!(ch, '\t' | '\n');
+    if text.chars().all(|ch| keep(&ch)) {
+        text.into()
+    } else {
+        text.chars().filter(keep).collect::<String>().into()
+    }
+}
+
 fn chars_from_utf16(rope: &ropey::Rope, range: &Range<usize>) -> Range<usize> {
     let total = rope.len_utf16_cu();
     let a = rope.utf16_cu_to_char(range.start.min(total));
@@ -1955,6 +1983,19 @@ pub(crate) mod tests {
         cx.simulate_keystrokes("cmd-right ctrl-a");
         let ctrl_a = head(&editor, cx);
         assert_eq!((home, ctrl_a), (4, 0));
+    }
+
+    #[gpui::test]
+    fn control_characters_from_the_input_handler_should_not_be_typed(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("xy", None, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            // An unhandled Ctrl-- arrives as U+001F, over the selected "x" here.
+            editor.replace_text_in_range(Some(0..1), "\u{1f}", window, cx);
+            editor.replace_text_in_range(None, "a\u{7}\tb\n", window, cx);
+            editor.replace_and_mark_text_in_range(None, "\u{1b}c", None, window, cx);
+            editor.unmark_text(window, cx);
+        });
+        assert_eq!(text(&editor, cx), "a\tb\ncxy");
     }
 
     #[gpui::test]
