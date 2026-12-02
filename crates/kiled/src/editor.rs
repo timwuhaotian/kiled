@@ -18,7 +18,7 @@ use gpui::{
     px,
 };
 use kiled_core::{
-    document::{Diagnostic, Document, Position},
+    document::{AnchorId, Diagnostic, Document, Position},
     files::{self, DiskState, Stamp},
     language::{self, Language},
     lsp::protocol,
@@ -147,6 +147,64 @@ const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(16);
 pub struct ReloadToken {
     stamp: Option<Stamp>,
     revision: u64,
+}
+
+/// A look at an editor's file on disk, taken from [`Editor::disk_check`] to run off the
+/// main thread.
+#[derive(Clone, Debug)]
+pub struct DiskCheck {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+    token: ReloadToken,
+    read: bool,
+}
+
+impl DiskCheck {
+    /// Stats the file (reading it when only its ctime moved) and, if it changed and the
+    /// editor had no unsaved edits, reads it. Blocking: for a background thread.
+    #[must_use]
+    pub fn run(self) -> DiskReport {
+        let state = match files::disk_state(&self.path, &self.stamp) {
+            // Never read or written: nothing to compare with.
+            DiskState::Changed if self.stamp.is_none() => DiskState::Unchanged,
+            state => state,
+        };
+        let loaded = (state == DiskState::Changed && self.read)
+            .then(|| files::load_file(&self.path).map_err(|err| err.to_string()));
+        DiskReport {
+            path: self.path,
+            token: self.token,
+            state,
+            loaded,
+        }
+    }
+}
+
+/// What a [`DiskCheck`] found, for [`Editor::apply_disk_check`].
+#[derive(Debug)]
+pub struct DiskReport {
+    path: PathBuf,
+    token: ReloadToken,
+    state: DiskState,
+    /// The new contents, when the file changed and was read.
+    loaded: Option<Result<files::Loaded, String>>,
+}
+
+/// What [`Editor::apply_disk_check`] did, for the workspace to tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiskOutcome {
+    /// Nothing changed on disk.
+    Unchanged,
+    /// The editor changed while the check ran (saved, reloaded, moved): nothing was done.
+    Stale,
+    /// The file is gone; `newly` the first time this was found.
+    Deleted { newly: bool },
+    /// The file changed and its new contents were taken.
+    Reloaded,
+    /// The file changed but couldn't be read: why, to tell.
+    Failed(String),
+    /// The file changed under unsaved edits; `newly` the first time this was found.
+    Conflict { newly: bool },
 }
 
 /// What an editor tells its workspace.
@@ -337,6 +395,21 @@ impl Editor {
         &self.doc
     }
 
+    /// A place in the text that follows its edits (Back and Forward keep these): see
+    /// [`Document::anchor`].
+    pub fn anchor(&mut self, offset: usize) -> AnchorId {
+        self.doc.anchor(offset)
+    }
+
+    /// Where `anchor` is now; `None` once released or evicted.
+    pub fn resolve(&self, anchor: AnchorId) -> Option<usize> {
+        self.doc.resolve(anchor)
+    }
+
+    pub fn release(&mut self, anchor: AnchorId) {
+        self.doc.release(anchor);
+    }
+
     pub fn language(&self) -> Option<&'static Language> {
         self.doc.language()
     }
@@ -346,13 +419,11 @@ impl Editor {
     pub fn title(&self) -> SharedString {
         match &self.path {
             Some(path) => {
-                let name = path
-                    .file_name()
-                    .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
+                let name = files::display_name(path);
                 if self.deleted {
                     format!("{name} (deleted)").into()
                 } else {
-                    name.into_owned().into()
+                    name.into()
                 }
             }
             None => format!("Untitled-{}", self.untitled).into(),
@@ -592,29 +663,82 @@ impl Editor {
         }
     }
 
-    /// Looks at the file on disk. One deleted or moved away leaves the tab unsaved and
-    /// titled "(deleted)", so that closing it asks first and saving writes it again; one
-    /// that came back is taken as before.
-    #[allow(
-        dead_code,
-        reason = "for the workspace to call when the window is activated"
-    )]
+    /// Looks at the file on disk, on this thread: [`Self::disk_check`], run and applied.
+    #[cfg(test)]
     pub fn check_disk(&mut self, cx: &mut Context<Self>) -> DiskState {
-        let Some(path) = &self.path else {
+        let Some(check) = self.disk_check() else {
             return DiskState::Unchanged;
         };
-        let state = match files::disk_state(path, &self.stamp) {
-            // Never read or written: nothing to compare with.
-            DiskState::Changed if self.stamp.is_none() => DiskState::Unchanged,
-            state => state,
-        };
-        let deleted = state == DiskState::Missing;
+        let report = check.run();
+        let state = report.state;
+        self.apply_disk_check(report, cx);
+        state
+    }
+
+    /// What looking at the file on disk takes, to run off the main thread
+    /// ([`DiskCheck::run`]) and give back to [`Self::apply_disk_check`]. `None` for an
+    /// untitled file.
+    pub fn disk_check(&self) -> Option<DiskCheck> {
+        Some(DiskCheck {
+            path: self.path.clone()?,
+            stamp: self.stamp,
+            token: self.reload_token(),
+            // Unsaved edits aren't replaced, so their file needn't be read.
+            read: !self.doc.is_dirty(),
+        })
+    }
+
+    /// Takes what a [`DiskCheck`] found. A file deleted or moved away leaves the tab
+    /// unsaved and titled "(deleted)", so that closing it asks first and saving writes it
+    /// again; one that came back is taken as before. A changed file is reloaded when the
+    /// editor is as it was when the check began; one with unsaved edits (made before the
+    /// check or while it ran) is marked as in conflict instead. A check overtaken by a
+    /// save, a reload or a move is dropped: the next one looks again.
+    pub fn apply_disk_check(&mut self, report: DiskReport, cx: &mut Context<Self>) -> DiskOutcome {
+        if self.path.as_ref() != Some(&report.path) || self.stamp != report.token.stamp {
+            return DiskOutcome::Stale;
+        }
+        let deleted = report.state == DiskState::Missing;
+        let was_deleted = self.deleted;
         if deleted != self.deleted {
             self.deleted = deleted;
             self.title_changed(cx);
             cx.notify();
         }
-        state
+        match report.state {
+            DiskState::Unchanged => DiskOutcome::Unchanged,
+            DiskState::Missing => DiskOutcome::Deleted {
+                newly: !was_deleted,
+            },
+            DiskState::Changed => {
+                let failed = match report.loaded {
+                    Some(Ok(loaded)) => {
+                        if self.apply_reload(loaded, report.token, cx) {
+                            return DiskOutcome::Reloaded;
+                        }
+                        None
+                    }
+                    Some(Err(err)) => Some(err),
+                    None => None,
+                };
+                if let Some(err) = failed
+                    && self.doc.is_current(report.token.revision)
+                {
+                    DiskOutcome::Failed(format!(
+                        "Can't reload {}: {err}. The editor's contents are unchanged.",
+                        report.path.display()
+                    ))
+                } else if self.doc.is_dirty() {
+                    let newly = !self.conflict;
+                    self.conflict = true;
+                    DiskOutcome::Conflict { newly }
+                } else {
+                    // Undone back to the saved text while the read ran: the next check
+                    // reloads.
+                    DiskOutcome::Stale
+                }
+            }
+        }
     }
 
     /// Takes the file's new contents from disk, as one undoable step.
@@ -637,7 +761,6 @@ impl Editor {
     }
 
     /// What the editor is now, to give [`Self::apply_reload`] with a read begun now.
-    #[allow(dead_code, reason = "for the workspace's background reads")]
     pub fn reload_token(&self) -> ReloadToken {
         ReloadToken {
             stamp: self.stamp,
@@ -648,7 +771,6 @@ impl Editor {
     /// Takes contents read in the background, as [`Self::reload`] does, unless the editor
     /// changed since the read began (`token`): saved meanwhile, or edited. Returns whether
     /// it took them.
-    #[allow(dead_code, reason = "for the workspace's background reads")]
     pub fn apply_reload(
         &mut self,
         loaded: files::Loaded,
@@ -2308,6 +2430,24 @@ pub(crate) mod tests {
         assert_eq!(
             (took_stale, took_fresh, text(&editor, cx)),
             (false, true, "two\n".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn a_disk_check_overtaken_by_a_save_should_be_dropped(cx: &mut TestAppContext) {
+        let path = scratch("check-then-save").join("a.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let (editor, cx) = editor_on(&path, cx);
+        let check = editor.read_with(cx, |editor, _| editor.disk_check().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let report = check.run();
+        // Saved before the check (which found the file gone) is applied: it writes it again.
+        let saved = editor.update(cx, Editor::save);
+        let outcome = editor.update(cx, |editor, cx| editor.apply_disk_check(report, cx));
+        let after = editor.read_with(cx, |editor, _| (editor.title(), editor.is_dirty()));
+        assert_eq!(
+            (saved, outcome, after),
+            (Ok(()), DiskOutcome::Stale, ("a.txt".into(), false))
         );
     }
 

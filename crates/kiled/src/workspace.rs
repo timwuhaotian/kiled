@@ -22,19 +22,19 @@ use gpui::{
     actions, anchored, div, prelude::*, px,
 };
 use kiled_core::{
-    document::LONG_LINE,
-    files::{self, DiskState},
+    document::{AnchorId, LONG_LINE},
+    files::{self, abbreviate_home},
 };
 
 use crate::{
     config,
-    editor::{BLINK_INTERVAL, Editor, EditorEvent},
+    editor::{BLINK_INTERVAL, DiskCheck, DiskOutcome, DiskReport, Editor, EditorEvent},
     file_tree::{self, FileTree, TreeEvent},
     keymap::{self, Command},
     lsp::{Lsp, LspEvent},
     picker::{Files, Picker, PickerEvent},
     session::{SavedFile, SavedWindow, Session, Store},
-    settings::{Settings, abbreviate_home},
+    settings::Settings,
     theme::Theme,
     update,
 };
@@ -232,7 +232,11 @@ pub struct Launch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Location {
     path: PathBuf,
+    /// Where it was when filed, or when its tab closed.
     offset: usize,
+    /// While its tab is open: the editor, and an anchor in its text that edits made since
+    /// (above it, say) carry along. Released when the location is dropped.
+    anchor: Option<(EntityId, AnchorId)>,
 }
 
 /// Where listing the folder's files for Quick Open stands.
@@ -240,8 +244,9 @@ struct Location {
 enum Listing {
     /// Not since the folder was set.
     Never,
-    /// Under way, since then.
-    Running(Instant),
+    /// Under way, since then; `again`: another was asked for meanwhile, to start when this
+    /// one ends.
+    Running { at: Instant, again: bool },
     /// Finished; it started then.
     Done(Instant),
 }
@@ -328,6 +333,11 @@ pub struct Workspace {
     project_files: Arc<Vec<PathBuf>>,
     files_task: Option<Task<()>>,
     listing: Listing,
+    /// Walks started, to show that a rescan asked for during one waits for it.
+    #[cfg(test)]
+    walks: usize,
+    /// The open files' look at the disk on activation ([`Self::check_disk`]).
+    disk_task: Option<Task<()>>,
     /// Files opened lately, the latest first, for Quick Open.
     recent: Vec<PathBuf>,
     sidebar: bool,
@@ -443,6 +453,9 @@ impl Workspace {
             project_files: Arc::new(Vec::new()),
             files_task: None,
             listing: Listing::Never,
+            #[cfg(test)]
+            walks: 0,
+            disk_task: None,
             recent: Vec::new(),
             sidebar: launch.sidebar,
             notices: Vec::new(),
@@ -496,34 +509,58 @@ impl Workspace {
         self.folder.clone_from(&folder);
         self.tree.update(cx, |tree, cx| tree.set_root(folder, cx));
         self.project_files = Arc::new(Vec::new());
-        self.listing = Listing::Never;
-        self.scan_project(cx);
+        self.request_scan(true, cx);
         self.schedule_save(cx);
         cx.notify();
     }
 
-    /// Lists the folder's files for Quick Open, off the main thread.
+    /// Lists the folder's files for Quick Open, off the main thread, unless that was done
+    /// lately.
     fn scan_project(&mut self, cx: &mut Context<Self>) {
+        self.request_scan(false, cx);
+    }
+
+    /// Lists the folder's files, at once if `force`. One walk runs at a time: a big folder
+    /// takes a while, and walks started on top of each other (the window activated twice,
+    /// files created in a row) would all do the same work. One asked for while another
+    /// runs is queued, at most one, and starts when the running one ends.
+    fn request_scan(&mut self, force: bool, cx: &mut Context<Self>) {
         let Some(root) = self.folder.clone() else {
             return;
         };
-        let started = match self.listing {
-            Listing::Running(at) | Listing::Done(at) => Some(at),
-            Listing::Never => None,
-        };
-        if started.is_some_and(|at| at.elapsed() < RESCAN_INTERVAL) {
-            return;
+        match &mut self.listing {
+            Listing::Running { at, again } => {
+                if force || at.elapsed() >= RESCAN_INTERVAL {
+                    *again = true;
+                }
+                return;
+            }
+            Listing::Done(at) if !force && at.elapsed() < RESCAN_INTERVAL => return,
+            Listing::Done(_) | Listing::Never => {}
         }
         let now = Instant::now();
-        self.listing = Listing::Running(now);
+        self.listing = Listing::Running {
+            at: now,
+            again: false,
+        };
+        #[cfg(test)]
+        {
+            self.walks += 1;
+        }
+        let walked = root.clone();
         let scan =
-            cx.background_spawn(async move { files::list_project(&root, PROJECT_FILE_LIMIT) });
+            cx.background_spawn(async move { files::list_project(&walked, PROJECT_FILE_LIMIT) });
         self.files_task = Some(cx.spawn(async move |this, cx| {
             let files = scan.await;
             let _ = this.update(cx, |this, cx| {
+                let again = matches!(this.listing, Listing::Running { again: true, .. });
                 this.listing = Listing::Done(now);
-                if *this.project_files != files {
+                // The folder changed while it was walked: what was found is another's.
+                if this.folder.as_ref() == Some(&root) && *this.project_files != files {
                     this.project_files = Arc::new(files);
+                }
+                if again {
+                    this.request_scan(true, cx);
                 }
                 this.feed_picker(cx);
             });
@@ -534,8 +571,7 @@ impl Workspace {
     /// here, so the rescan throttle (for changes elsewhere) doesn't apply.
     fn refresh_files(&mut self, cx: &mut Context<Self>) {
         self.tree.update(cx, FileTree::refresh);
-        self.listing = Listing::Never;
-        self.scan_project(cx);
+        self.request_scan(true, cx);
     }
 
     // ── explorer file management ──────────────────────────────────────────────────────
@@ -572,9 +608,7 @@ impl Workspace {
         let to = match files::rename_entry(from, name) {
             Ok(to) => to,
             Err(err) => {
-                let old = from
-                    .file_name()
-                    .map_or_else(|| from.to_string_lossy(), |name| name.to_string_lossy());
+                let old = files::display_name(from);
                 self.push_notice(
                     format!("Can't rename {old} to {name}: {err}."),
                     Level::Error,
@@ -630,10 +664,7 @@ impl Workspace {
             );
             return;
         }
-        let name = path
-            .file_name()
-            .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
-            .into_owned();
+        let name = files::display_name(&path);
         let message = format!("Move {name} to the Trash?");
         let detail = "It stays in the Trash until you empty it, and Finder can put it back.";
         let answer = window.prompt(
@@ -692,6 +723,7 @@ impl Workspace {
                 // trashed path doesn't belong there, nor in the other histories.
                 this.recent.retain(|recent| !recent.starts_with(&path));
                 this.closed.retain(|closed| !closed.starts_with(&path));
+                // Their editors were closed just now, and the anchors went with them.
                 this.back
                     .retain(|location| !location.path.starts_with(&path));
                 this.forward
@@ -721,9 +753,7 @@ impl Workspace {
         let loaded = match files::load_file(path) {
             Ok(loaded) => loaded,
             Err(err) => {
-                let name = path
-                    .file_name()
-                    .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy());
+                let name = files::display_name(path);
                 self.push_notice(format!("Can't open {name}: {err}."), Level::Error, cx);
                 return None;
             }
@@ -903,12 +933,9 @@ impl Workspace {
                 }
             }
             EditorEvent::Jumped(from) => {
-                if let Some(path) = editor.read(cx).path() {
-                    self.back.push(Location {
-                        path: path.to_owned(),
-                        offset: *from,
-                    });
-                    self.forward.clear();
+                if let Some(location) = location_in(editor, *from, cx) {
+                    self.back.push(location);
+                    self.clear_forward(cx);
                 }
             }
             EditorEvent::ContextMenu { position } => {
@@ -1026,6 +1053,15 @@ impl Workspace {
     fn remove_editor(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let editor = self.editors.remove(index);
         self.editor_subscriptions.remove(&editor.entity_id());
+        // Its anchors go with its text: Back and Forward keep where they had got to.
+        for location in self.back.iter_mut().chain(&mut self.forward) {
+            if let Some((id, anchor)) = location.anchor
+                && id == editor.entity_id()
+            {
+                location.offset = editor.read(cx).resolve(anchor).unwrap_or(location.offset);
+                location.anchor = None;
+            }
+        }
         editor.update(cx, |editor, cx| {
             if let Some(path) = editor.path() {
                 self.closed.push(path.to_owned());
@@ -1753,57 +1789,82 @@ impl Workspace {
 
     fn on_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_config_if_changed(window, cx);
-        self.tree.update(cx, FileTree::refresh);
+        self.tree.update(cx, FileTree::refresh_in_background);
         self.scan_project(cx);
         // A server that crashed or wasn't found gets another try: the user may have
         // installed or fixed it meanwhile.
         self.lsp.update(cx, Lsp::retry_dead);
-        for editor in self.editors.clone() {
-            let was = editor.read(cx).title();
-            let state = editor.update(cx, Editor::check_disk);
-            let (dirty, conflict, title, name) = {
-                let editor = editor.read(cx);
-                (
-                    editor.is_dirty(),
-                    editor.conflict,
-                    editor.title(),
-                    file_name_of(editor),
-                )
-            };
-            match state {
-                DiskState::Unchanged => continue,
-                // Told once, when the title turns to "(deleted)"; the tab stays unsaved
-                // until it is saved (which writes the file again) or closed (which asks).
-                DiskState::Missing => {
-                    if title != was {
-                        self.push_notice(
-                            format!(
-                                "{name} was deleted on disk. Its contents are still here; save to write it again."
-                            ),
-                            Level::Warning,
-                            cx,
-                        );
-                    }
-                    continue;
-                }
-                DiskState::Changed => {}
-            }
-            if dirty {
-                if !conflict {
-                    editor.update(cx, |editor, _| editor.conflict = true);
-                    self.push_notice(
-                        format!(
-                            "{title} changed on disk. Your unsaved edits are kept; saving asks before replacing the file."
-                        ),
-                        Level::Warning,
-                        cx,
-                    );
-                }
-            } else if let Err(err) = editor.update(cx, Editor::reload) {
-                self.push_notice(err, Level::Error, cx);
-            }
+        self.check_disk(cx);
+    }
+
+    /// Looks at every open file on disk, off the main thread (a stat each, and a read of
+    /// each changed clean file, on a slow or network disk add up), then reloads, marks
+    /// deleted or marks in conflict on the main thread. An editor edited, saved or
+    /// reloaded while its check ran keeps what it has: [`Editor::apply_disk_check`]
+    /// refuses a check its editor has moved past.
+    fn check_disk(&mut self, cx: &mut Context<Self>) {
+        let checks: Vec<(WeakEntity<Editor>, DiskCheck)> = self
+            .editors
+            .iter()
+            .filter_map(|editor| Some((editor.downgrade(), editor.read(cx).disk_check()?)))
+            .collect();
+        if checks.is_empty() {
+            return;
         }
-        cx.notify();
+        let run = cx.background_spawn(async move {
+            checks
+                .into_iter()
+                .map(|(editor, check)| (editor, check.run()))
+                .collect::<Vec<_>>()
+        });
+        self.disk_task = Some(cx.spawn(async move |this, cx| {
+            let reports = run.await;
+            let _ = this.update(cx, |this, cx| {
+                for (editor, report) in reports {
+                    if let Some(editor) = editor.upgrade() {
+                        this.apply_disk_report(&editor, report, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn apply_disk_report(
+        &mut self,
+        editor: &Entity<Editor>,
+        report: DiskReport,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = editor.update(cx, |editor, cx| editor.apply_disk_check(report, cx));
+        let (title, name) = {
+            let editor = editor.read(cx);
+            (editor.title(), file_name_of(editor))
+        };
+        match outcome {
+            DiskOutcome::Unchanged
+            | DiskOutcome::Stale
+            | DiskOutcome::Reloaded
+            | DiskOutcome::Deleted { newly: false }
+            | DiskOutcome::Conflict { newly: false } => {}
+            // Told once, when the title turns to "(deleted)"; the tab stays unsaved until
+            // it is saved (which writes the file again) or closed (which asks).
+            DiskOutcome::Deleted { newly: true } => self.push_notice(
+                format!(
+                    "{name} was deleted on disk. Its contents are still here; save to write it again."
+                ),
+                Level::Warning,
+                cx,
+            ),
+            DiskOutcome::Conflict { newly: true } => self.push_notice(
+                format!(
+                    "{title} changed on disk. Your unsaved edits are kept; saving asks before replacing the file."
+                ),
+                Level::Warning,
+                cx,
+            ),
+            DiskOutcome::Failed(err) => self.push_notice(err, Level::Error, cx),
+        }
     }
 
     /// Also called by the Settings window right after it writes a file.
@@ -1995,6 +2056,7 @@ impl Workspace {
         self.confirm_unsaved(editors, window, cx, move |this, window, cx| {
             this.remove_all(window, cx);
             this.lsp.update(cx, Lsp::stop_all);
+            // The editors are gone, and their anchors with them.
             this.back.clear();
             this.forward.clear();
             this.recent.clear();
@@ -2126,7 +2188,7 @@ impl Workspace {
         Files {
             project: Arc::clone(&self.project_files),
             recent,
-            listing: matches!(self.listing, Listing::Running(_)),
+            listing: matches!(self.listing, Listing::Running { .. }),
             folder: self.folder.is_some(),
         }
     }
@@ -2159,11 +2221,13 @@ impl Workspace {
                     None => path,
                 };
                 let here = self.location(cx);
-                if self.open_path(&path, true, window, cx).is_some()
-                    && let Some(here) = here
-                {
-                    self.back.push(here);
-                    self.forward.clear();
+                if self.open_path(&path, true, window, cx).is_some() {
+                    if let Some(here) = here {
+                        self.back.push(here);
+                        self.clear_forward(cx);
+                    }
+                } else if let Some(here) = here {
+                    self.release_location(&here, cx);
                 }
             }
             PickerEvent::Run(command) => {
@@ -2183,12 +2247,40 @@ impl Workspace {
     }
 
     /// Where the active editor's cursor is, for Back.
-    fn location(&self, cx: &App) -> Option<Location> {
-        let editor = self.active_editor()?.read(cx);
-        Some(Location {
-            path: editor.path()?.to_owned(),
-            offset: editor.document().selections().primary().head,
-        })
+    fn location(&self, cx: &mut App) -> Option<Location> {
+        let editor = self.active_editor()?;
+        let offset = editor.read(cx).document().selections().primary().head;
+        location_in(editor, offset, cx)
+    }
+
+    /// Where `location` is now: its anchor, while its tab is open and the anchor held; else
+    /// where it was filed (clamped when it is reached).
+    fn location_offset(&self, location: &Location, cx: &App) -> usize {
+        location
+            .anchor
+            .and_then(|(id, anchor)| {
+                self.editors
+                    .iter()
+                    .find(|editor| editor.entity_id() == id)
+                    .and_then(|editor| editor.read(cx).resolve(anchor))
+            })
+            .unwrap_or(location.offset)
+    }
+
+    /// `location` is no longer kept: its anchor goes, so it isn't carried through edits.
+    fn release_location(&self, location: &Location, cx: &mut App) {
+        if let Some((id, anchor)) = location.anchor
+            && let Some(editor) = self.editors.iter().find(|editor| editor.entity_id() == id)
+        {
+            editor.update(cx, |editor, _| editor.release(anchor));
+        }
+    }
+
+    /// A new jump drops what Forward had.
+    fn clear_forward(&mut self, cx: &mut App) {
+        for location in std::mem::take(&mut self.forward) {
+            self.release_location(&location, cx);
+        }
     }
 
     fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2200,6 +2292,8 @@ impl Workspace {
         let Some(target) = target else {
             return;
         };
+        let offset = self.location_offset(&target, cx);
+        self.release_location(&target, cx);
         if let Some(here) = self.location(cx) {
             if back {
                 self.forward.push(here);
@@ -2209,7 +2303,7 @@ impl Workspace {
         }
         if let Some(editor) = self.open_path(&target.path, true, window, cx) {
             editor.update(cx, |editor, cx| {
-                editor.select_and_center(target.offset..target.offset, cx);
+                editor.select_and_center(offset..offset, cx);
             });
         }
     }
@@ -2376,17 +2470,22 @@ fn report(
     }
 }
 
+/// A place in `editor`'s file, anchored in its text; `None` for an untitled editor.
+fn location_in(editor: &Entity<Editor>, offset: usize, cx: &mut App) -> Option<Location> {
+    let path = editor.read(cx).path()?.to_owned();
+    let anchor = editor.update(cx, |editor, _| editor.anchor(offset));
+    Some(Location {
+        path,
+        offset,
+        anchor: Some((editor.entity_id(), anchor)),
+    })
+}
+
 /// The editor's file name, for notices: unlike the title, never with "(deleted)".
 fn file_name_of(editor: &Editor) -> String {
-    editor.path().map_or_else(
-        || editor.title().to_string(),
-        |path| {
-            path.file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        },
-    )
+    editor
+        .path()
+        .map_or_else(|| editor.title().to_string(), files::display_name)
 }
 
 /// The name Save As suggests: the file's own, or "Untitled-N" for a new one.
@@ -2413,7 +2512,9 @@ fn home() -> PathBuf {
 
 /// What makes two paths one file: the device and inode a path leads to, or, when it
 /// doesn't exist (a tab whose file was deleted, a Save As target), its canonical spelling
-/// (the folder resolved, the name kept).
+/// (the folder resolved, the name kept). A file with hard links has its path instead, as
+/// in VS Code: each link is a file of its own, which a rename or a save by another
+/// program (writing a new file in its place) can part from the others at any time.
 #[derive(Debug, PartialEq, Eq)]
 enum FileIdentity {
     Inode(u64, u64),
@@ -2425,7 +2526,12 @@ impl FileIdentity {
     fn of(path: &Path) -> Self {
         use std::os::unix::fs::MetadataExt as _;
         if let Ok(meta) = std::fs::metadata(path) {
-            return Self::Inode(meta.dev(), meta.ino());
+            if meta.nlink() <= 1 {
+                return Self::Inode(meta.dev(), meta.ino());
+            }
+            if let Ok(canonical) = path.canonicalize() {
+                return Self::Path(canonical);
+            }
         }
         path.parent()
             .and_then(|parent| parent.canonicalize().ok())
@@ -3318,12 +3424,7 @@ fn context_menu_popover(menu: &ContextMenu, cx: &mut Context<Workspace>) -> AnyE
 impl Workspace {
     /// The window's title ("file — folder") and edited mark, set when they change.
     fn sync_titlebar(&mut self, window: &mut Window, cx: &App) {
-        let folder_name = |folder: &PathBuf| {
-            folder
-                .file_name()
-                .map_or_else(|| folder.to_string_lossy(), |name| name.to_string_lossy())
-                .into_owned()
-        };
+        let folder_name = |folder: &PathBuf| files::display_name(folder);
         let title: SharedString = match (self.active_editor(), &self.folder) {
             (Some(editor), Some(folder)) => {
                 format!("{} — {}", editor.read(cx).title(), folder_name(folder)).into()
@@ -3800,6 +3901,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&file, "changed elsewhere\n").unwrap();
         workspace.update_in(cx, Workspace::on_activated);
+        cx.run_until_parked();
         let text = workspace.read_with(cx, |this, cx| {
             this.active_editor()
                 .map(|editor| editor.read(cx).document().rope().to_string())
@@ -4658,8 +4760,10 @@ mod tests {
         let (workspace, cx) = workspace(one_file(&dir), cx);
         std::fs::remove_file(dir.join("notes.txt")).unwrap();
         workspace.update_in(cx, Workspace::on_activated);
+        cx.run_until_parked();
         // Told once, not at every return to the window.
         workspace.update_in(cx, Workspace::on_activated);
+        cx.run_until_parked();
         let state = active_state(&workspace, cx);
         let notices = notice_texts(&workspace, cx);
         cx.simulate_keystrokes("cmd-w");
@@ -4759,6 +4863,7 @@ mod tests {
         let (workspace, cx) = workspace(one_file(&dir), cx);
         std::fs::remove_file(dir.join("notes.txt")).unwrap();
         workspace.update_in(cx, Workspace::on_activated);
+        cx.run_until_parked();
         cx.simulate_keystrokes("cmd-n");
         let names = workspace.read_with(cx, |this, cx| {
             this.editors
@@ -5177,5 +5282,102 @@ mod tests {
             [1, 999, 1_000, 20_000, 1_234_567].map(group_thousands),
             ["1", "999", "1,000", "20,000", "1,234,567"]
         );
+    }
+
+    #[gpui::test]
+    fn an_edit_made_while_the_disk_is_read_should_be_kept(cx: &mut TestAppContext) {
+        let dir = scratch("edit-during-read");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir.join("notes.txt"), "changed elsewhere\n").unwrap();
+        // The check starts on a clean editor (so it reads the file to reload it), and the
+        // user types before it comes back.
+        workspace.update_in(cx, Workspace::on_activated);
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        let (text, dirty, conflict) = workspace.read_with(cx, |this, cx| {
+            let editor = this.active_editor().unwrap().read(cx);
+            (
+                editor.document().rope().to_string(),
+                editor.is_dirty(),
+                editor.conflict,
+            )
+        });
+        assert_eq!(
+            (text.as_str(), dirty, conflict, notice_texts(&workspace, cx)),
+            (
+                "xhello\n",
+                true,
+                true,
+                vec![
+                    "notes.txt changed on disk. Your unsaved edits are kept; saving asks before replacing the file."
+                        .to_owned()
+                ]
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn a_rescan_asked_for_during_a_walk_should_wait_for_it(cx: &mut TestAppContext) {
+        let dir = scratch("one-walk");
+        let (workspace, cx) = workspace(
+            Launch {
+                folder: Some(dir.clone()),
+                ..Launch::default()
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        let before = workspace.read_with(cx, |this, _| this.walks);
+        workspace.update(cx, |this, cx| {
+            this.refresh_files(cx);
+            this.refresh_files(cx);
+            this.refresh_files(cx);
+        });
+        let during = workspace.read_with(cx, |this, _| this.walks - before);
+        std::fs::write(dir.join("later.txt"), "").unwrap();
+        cx.run_until_parked();
+        let (after, found) = workspace.read_with(cx, |this, _| {
+            (
+                this.walks - before,
+                this.project_files.contains(&PathBuf::from("later.txt")),
+            )
+        });
+        // One walk at once; the two asked for meanwhile make one more, not two.
+        assert_eq!((during, after, found), (1, 2, true));
+    }
+
+    #[gpui::test]
+    fn back_should_follow_an_edit_made_above_where_it_returns(cx: &mut TestAppContext) {
+        let dir = scratch("back-anchor");
+        std::fs::write(dir.join("notes.txt"), "a\nb\nc\nd\n").unwrap();
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        let editor = workspace.read_with(cx, |this, _| this.active_editor().unwrap().clone());
+        editor.update(cx, |editor, cx| editor.select_and_center(6..6, cx));
+        workspace.update(cx, |this, cx| {
+            let here = this.location(cx).unwrap();
+            this.back.push(here);
+        });
+        editor.update(cx, |editor, cx| editor.select_and_center(0..0, cx));
+        cx.simulate_input("new\n");
+        workspace.update_in(cx, |this, window, cx| this.navigate(true, window, cx));
+        let head = editor.read_with(cx, |editor, _| {
+            editor.document().selections().primary().head
+        });
+        // "d" moved from 6 to 10 with the four characters typed above it.
+        assert_eq!(head, 10);
+    }
+
+    #[gpui::test]
+    fn a_hard_link_should_open_in_a_tab_of_its_own(cx: &mut TestAppContext) {
+        let dir = scratch("hard-link");
+        std::fs::hard_link(dir.join("notes.txt"), dir.join("hard.txt")).unwrap();
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        workspace.update_in(cx, |this, window, cx| {
+            this.open_path(&dir.join("hard.txt"), true, window, cx);
+            this.open_path(&dir.join("src/../notes.txt"), true, window, cx);
+        });
+        let tabs = workspace.read_with(cx, |this, _| this.editors.len());
+        assert_eq!(tabs, 2);
     }
 }

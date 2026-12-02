@@ -10,7 +10,8 @@ use std::{
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString, Stateful,
-    Subscription, UniformListScrollHandle, Window, actions, div, prelude::*, px, uniform_list,
+    Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    uniform_list,
 };
 use kiled_core::files::{self, Entry};
 
@@ -97,10 +98,21 @@ struct Row {
     editing: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum InlineKind {
     Create { dir: PathBuf, is_dir: bool },
     Rename { from: PathBuf },
+}
+
+impl InlineKind {
+    /// What the name is typed for went away: the entry being renamed, or the folder a new
+    /// one goes in.
+    fn target_gone(&self) -> bool {
+        match self {
+            Self::Rename { from } => std::fs::symlink_metadata(from).is_err(),
+            Self::Create { dir, .. } => !dir.is_dir(),
+        }
+    }
 }
 
 /// A name being typed in the tree. Dropping it drops the subscription, so the field's blur
@@ -122,6 +134,9 @@ pub struct FileTree {
     active: Option<PathBuf>,
     scroll: UniformListScrollHandle,
     editing: Option<InlineEdit>,
+    /// Bumped by every refresh, so a background one overtaken by another is dropped.
+    generation: u64,
+    relist: Option<Task<()>>,
 }
 
 impl EventEmitter<TreeEvent> for FileTree {}
@@ -144,6 +159,8 @@ impl FileTree {
             active: None,
             scroll: UniformListScrollHandle::new(),
             editing: None,
+            generation: 0,
+            relist: None,
         }
     }
 
@@ -164,10 +181,12 @@ impl FileTree {
     /// stays (the window coming back from another app refreshes) unless what it names
     /// went meanwhile: the entry being renamed, or the folder a new one goes in.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let target_gone = self.editing.as_ref().is_some_and(|edit| match &edit.kind {
-            InlineKind::Rename { from } => std::fs::symlink_metadata(from).is_err(),
-            InlineKind::Create { dir, .. } => !dir.is_dir(),
-        });
+        self.generation += 1;
+        self.relist = None;
+        let target_gone = self
+            .editing
+            .as_ref()
+            .is_some_and(|edit| edit.kind.target_gone());
         if target_gone {
             self.editing = None;
         }
@@ -175,6 +194,56 @@ impl FileTree {
         self.expanded.retain(|dir| dir.is_dir());
         self.rebuild();
         cx.notify();
+    }
+
+    /// [`Self::refresh`], with the folders read off the main thread: for the window coming
+    /// back, where a slow or network disk shouldn't hold up the first frame. The old rows
+    /// show until the new ones are read; a folder expanded meanwhile keeps what it read.
+    pub fn refresh_in_background(&mut self, cx: &mut Context<Self>) {
+        if self.root.is_none() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let dirs: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+        let editing = self.editing.as_ref().map(|edit| edit.kind.clone());
+        let read = cx.background_spawn(async move {
+            let mut listings = HashMap::new();
+            let mut gone = HashSet::new();
+            for dir in dirs {
+                if dir.is_dir() {
+                    let entries = files::list_dir(&dir).unwrap_or_default();
+                    listings.insert(dir, entries);
+                } else {
+                    gone.insert(dir);
+                }
+            }
+            let target_gone = editing.clone().filter(InlineKind::target_gone);
+            (listings, gone, target_gone)
+        });
+        self.relist = Some(cx.spawn(async move |this, cx| {
+            let (listings, gone, target_gone) = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                if target_gone.is_some()
+                    && this.editing.as_ref().map(|edit| &edit.kind) == target_gone.as_ref()
+                {
+                    this.editing = None;
+                }
+                this.expanded.retain(|dir| !gone.contains(dir));
+                // What was read before the refresh began is stale; a folder expanded since
+                // was read just now.
+                let expanded = &this.expanded;
+                this.listings.retain(|dir, _| {
+                    expanded.contains(dir) && !listings.contains_key(dir) && !gone.contains(dir)
+                });
+                this.listings.extend(listings);
+                this.rebuild();
+                cx.notify();
+            });
+        }));
     }
 
     fn listing(&mut self, dir: &Path) -> &[Entry] {
@@ -859,6 +928,30 @@ mod tests {
                     "README.md".to_owned()
                 ]
             )
+        );
+    }
+
+    #[gpui::test]
+    fn a_background_refresh_should_show_what_it_read_once_read(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("kiled-tree-relist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let tree = cx.new(FileTree::new);
+        let names = |tree: &FileTree| -> Vec<String> {
+            tree.rows.iter().map(|row| row.name.to_string()).collect()
+        };
+        tree.update(cx, |tree, cx| tree.set_root(Some(dir.clone()), cx));
+        std::fs::write(dir.join("new.txt"), "").unwrap();
+        std::fs::remove_dir(dir.join("src")).unwrap();
+        let before = tree.update(cx, |tree, cx| {
+            tree.refresh_in_background(cx);
+            names(tree)
+        });
+        cx.run_until_parked();
+        let after = tree.read_with(cx, |tree, _| names(tree));
+        assert_eq!(
+            (before, after),
+            (vec!["src".to_owned()], vec!["new.txt".to_owned()])
         );
     }
 

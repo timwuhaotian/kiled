@@ -143,9 +143,6 @@ impl Settings {
     }
 }
 
-// The home-folder helper lives in core; re-exported for the callers that reach it here.
-pub use kiled_core::files::abbreviate_home;
-
 /// `text` with the top-level `key = value`: an existing assignment's value replaced (its
 /// trailing comment kept), else one added after the other top-level keys, or after the
 /// comments heading a file that has none yet. Edited as a TOML
