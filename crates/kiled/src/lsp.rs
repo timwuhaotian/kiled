@@ -242,6 +242,15 @@ impl Lsp {
     /// first. Waits for `PATH` if it isn't known yet.
     fn revive(&mut self, index: usize, cx: &mut Context<Self>) {
         let server = &mut self.servers[index];
+        // A live one's problems would otherwise stay: the exit that clears them is never
+        // heard, its reader being dropped below. A dead one's were cleared when it died.
+        if matches!(server.state, State::Starting | State::Running) {
+            for (editor, _) in &server.docs {
+                let _ = editor.update(cx, |editor, cx| {
+                    editor.set_diagnostics(Vec::new(), None, cx);
+                });
+            }
+        }
         if let Some(client) = server.client.take() {
             client.shutdown();
         }
@@ -353,20 +362,21 @@ impl Lsp {
         }
     }
 
-    /// Sends a request to a running server.
+    /// Sends a request to a running server, cancelled with it if the returned future is
+    /// dropped first. It fails with the error's message only: see [`Self::request_with`] for
+    /// its code ([`RequestError::is_stale`](kiled_core::lsp::RequestError::is_stale)).
     pub fn request(
         &self,
         id: ServerId,
         method: &str,
         params: Value,
     ) -> Option<impl Future<Output = Result<Value, String>> + Send + 'static + use<>> {
-        let client = self.running(id)?.client.as_ref()?;
-        Some(client.request(method, params))
+        let request = self.request_with(id, method, params, Duration::MAX)?;
+        Some(async move { request.await.map_err(|err| err.message) })
     }
 
-    /// Sends a request to a running server that is given up on after `timeout`, or when the
-    /// returned future is dropped, the server told either way.
-    #[allow(dead_code, reason = "for the editor and workspace to call")]
+    /// Sends a request to a running server that is given up on after `timeout` (never, for
+    /// [`Duration::MAX`]), or when the returned future is dropped, the server told either way.
     pub fn request_with(
         &self,
         id: ServerId,
@@ -581,7 +591,12 @@ impl Lsp {
                     let Some((uri, list)) = protocol::diagnostics(&params) else {
                         return;
                     };
-                    let version = params["version"].as_i64();
+                    // A server told of no changes (sync kind 0) only knows the version it
+                    // was opened with, which the editor has long moved past: its problems
+                    // are taken whatever version they name, or they'd never show.
+                    let version = params["version"]
+                        .as_i64()
+                        .filter(|_| server.caps.sync != TextSync::None);
                     // Matched by the file named, not the spelling: a server may encode a
                     // path's `+` or `@` where Kiled didn't, or the other way round.
                     for (editor, open) in &server.docs {
@@ -928,6 +943,77 @@ mod tests {
             editor.read_with(cx, |editor, _| editor.doc.diagnostics().len()),
             1
         );
+    }
+
+    /// A running server `id` serving `editor`'s file, with no process behind it.
+    fn running_server(id: ServerId, editor: &gpui::Entity<Editor>, sync: TextSync) -> Server {
+        let spec = language::SERVERS
+            .iter()
+            .find(|server| server.name == "taplo")
+            .unwrap();
+        Server {
+            id,
+            generation: 1,
+            candidates: vec![spec],
+            spec,
+            root: PathBuf::from("/x"),
+            project: None,
+            state: State::Running,
+            client: None,
+            caps: protocol::Capabilities {
+                sync,
+                ..protocol::Capabilities::default()
+            },
+            docs: vec![(editor.downgrade(), protocol::uri_of(Path::new("/x/a.toml")))],
+            progress: BTreeMap::new(),
+            events_task: None,
+        }
+    }
+
+    fn publish(lsp: &gpui::Entity<Lsp>, id: ServerId, cx: &mut gpui::VisualTestContext) {
+        let range = json!({"start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 0}});
+        lsp.update(cx, |lsp, cx| {
+            lsp.on_event(
+                id,
+                1,
+                Event::Notification {
+                    method: "textDocument/publishDiagnostics".into(),
+                    params: json!({"uri": "file:///x/a.toml", "version": 0,
+                        "diagnostics": [{"range": range, "message": "bad"}]}),
+                },
+                cx,
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_server_told_of_no_changes_should_still_show_its_problems(cx: &mut TestAppContext) {
+        let (_dir, editor, lsp, cx) = toml_editor("nosync", cx);
+        // Edited since it opened: the editor is past the version the server was told of.
+        editor.update(cx, |editor, _| editor.lsp_version = 3);
+        lsp.update(cx, |lsp, _| {
+            lsp.servers.push(running_server(7, &editor, TextSync::Full));
+            lsp.servers.push(running_server(8, &editor, TextSync::None));
+        });
+        publish(&lsp, 7, cx);
+        let stale = editor.read_with(cx, |editor, _| editor.doc.diagnostics().len());
+        publish(&lsp, 8, cx);
+        let shown = editor.read_with(cx, |editor, _| editor.doc.diagnostics().len());
+        assert_eq!((stale, shown), (0, 1));
+    }
+
+    #[gpui::test]
+    fn restarting_a_running_server_should_clear_its_problems(cx: &mut TestAppContext) {
+        let (_dir, editor, lsp, cx) = toml_editor("restart-clears", cx);
+        lsp.update(cx, |lsp, _| {
+            lsp.servers.push(running_server(7, &editor, TextSync::Full));
+        });
+        publish(&lsp, 7, cx);
+        let before = editor.read_with(cx, |editor, _| editor.doc.diagnostics().len());
+        lsp.update(cx, |lsp, cx| lsp.restart(None, cx));
+        let after = editor.read_with(cx, |editor, _| editor.doc.diagnostics().len());
+        assert_eq!((before, after), (1, 0));
     }
 
     #[test]

@@ -306,7 +306,8 @@ impl Client {
         }
     }
 
-    /// Sends a request that is given up on after `timeout`, or as soon as the future is
+    /// Sends a request that is given up on after `timeout` (never, if that is too long for a
+    /// clock to reach, as [`Duration::MAX`] is), or as soon as the future is
     /// dropped: either way the server is told (`$/cancelRequest`) so it can stop working on
     /// it, and it no longer waits for an answer here.
     ///
@@ -322,8 +323,12 @@ impl Client {
                 let _ = tx.send(result);
             }),
         );
-        if let Some(id) = id {
-            let _ = self.deadlines.send((Instant::now() + timeout, id));
+        // A timeout too long to reach (`Duration::MAX`) is none: the request waits until it
+        // is answered, dropped, or the server stops.
+        if let Some(id) = id
+            && let Some(deadline) = Instant::now().checked_add(timeout)
+        {
+            let _ = self.deadlines.send((deadline, id));
         }
         Request {
             id,
@@ -832,6 +837,17 @@ done
             (with.as_ref().map_err(RequestError::is_stale), plain),
             (Err(true), Err("modified".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_request_without_a_deadline_should_wait_for_its_answer() {
+        let dir = scratch("no-deadline");
+        let (client, _events, _) = start_fake(&dir);
+        // Used to overflow the clock and panic.
+        let result =
+            block_on(client.request_with("textDocument/formatting", json!({}), Duration::MAX));
+        client.shutdown();
+        assert_eq!(result.map_err(|err| err.is_stale()), Err(true));
     }
 
     #[test]

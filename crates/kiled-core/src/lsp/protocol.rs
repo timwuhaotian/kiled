@@ -484,8 +484,10 @@ pub fn completion(result: &Value) -> (Vec<CompletionItem>, bool) {
 }
 
 /// A snippet's text without its syntax: tab stops (`$1`, `${2}`) dropped, placeholders
-/// (`${1:name}`) and choices (`${1|a,b|}`, the first) kept as their text, variables dropped
-/// or their default kept, and `\$`, `\}`, `\\` unescaped.
+/// (`${1:name}`) and choices (`${1|a,b|}`, the first) kept as their text, variables
+/// (`$TM_FILENAME`, `${name:default}`) dropped or their default kept, transforms
+/// (`${1/(.*)/${1:/upcase}/}`) dropped whole, and `\$`, `\}`, `\\` unescaped (and `\,`,
+/// `\|` inside a choice).
 #[must_use]
 pub fn plain_snippet(snippet: &str) -> String {
     let chars: Vec<char> = snippet.chars().collect();
@@ -493,58 +495,49 @@ pub fn plain_snippet(snippet: &str) -> String {
     // Placeholders open around here, whose `}` ends them rather than being text.
     let mut open = 0usize;
     let mut i = 0;
-    let name_len = |from: usize| {
+    // A tab stop's number is digits only: `$1px` is stop 1, then `px`.
+    let digits = |from: usize| {
         chars[from..]
             .iter()
-            .take_while(|ch| ch.is_ascii_alphanumeric() || **ch == '_')
+            .take_while(|ch| ch.is_ascii_digit())
             .count()
+    };
+    // A variable's name starts with a letter or `_`.
+    let name = |from: usize| match chars.get(from) {
+        Some(ch) if ch.is_ascii_alphabetic() || *ch == '_' => chars[from..]
+            .iter()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || **ch == '_')
+            .count(),
+        _ => 0,
     };
     while i < chars.len() {
         match chars[i] {
             '\\' if chars
                 .get(i + 1)
-                .is_some_and(|next| matches!(next, '$' | '}' | '\\' | ',' | '|')) =>
+                .is_some_and(|next| matches!(next, '$' | '}' | '\\')) =>
             {
                 out.push(chars[i + 1]);
                 i += 2;
             }
-            '$' if chars
-                .get(i + 1)
-                .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_') =>
-            {
-                i += 1 + name_len(i + 1);
-            }
-            '$' if chars.get(i + 1) == Some(&'{') && name_len(i + 2) > 0 => {
-                i += 2 + name_len(i + 2);
+            '$' if digits(i + 1) > 0 => i += 1 + digits(i + 1),
+            '$' if name(i + 1) > 0 => i += 1 + name(i + 1),
+            '$' if chars.get(i + 1) == Some(&'{') && (digits(i + 2) > 0 || name(i + 2) > 0) => {
+                let start = i;
+                let is_stop = digits(i + 2) > 0;
+                i += 2 + if is_stop { digits(i + 2) } else { name(i + 2) };
                 match chars.get(i) {
                     Some(':') => {
                         open += 1;
                         i += 1;
                     }
-                    Some('|') => {
-                        // The first choice, then past the closing `|}`.
-                        i += 1;
-                        while let Some(&ch) = chars.get(i) {
-                            if ch == ',' || ch == '|' {
-                                break;
-                            }
-                            if ch == '\\' && i + 1 < chars.len() {
-                                i += 1;
-                            }
-                            out.push(chars[i]);
-                            i += 1;
-                        }
-                        while i < chars.len() && chars[i] != '}' {
-                            i += 1;
-                        }
-                        i += 1;
-                    }
-                    // `}` ends a bare tab stop; a transform (`/…/…/`) is dropped whole.
+                    Some('|') if is_stop => i = first_choice(&chars, i + 1, &mut out),
+                    Some('}') => i += 1,
+                    // A transform (`/regex/format/options`), whose format may hold `${…}` of
+                    // its own: dropped up to the `}` that closes this one.
+                    Some('/') => i = past_closing_brace(&chars, i),
+                    // Not snippet syntax after all: text.
                     _ => {
-                        while i < chars.len() && chars[i] != '}' {
-                            i += 1;
-                        }
-                        i += 1;
+                        out.extend(&chars[start..i]);
                     }
                 }
             }
@@ -559,6 +552,58 @@ pub fn plain_snippet(snippet: &str) -> String {
         }
     }
     out
+}
+
+/// Writes the first choice of a choice list starting at `i` (just past its `|`), and returns
+/// where the text after its closing `|}` starts.
+fn first_choice(chars: &[char], mut i: usize, out: &mut String) -> usize {
+    let mut first = true;
+    while let Some(&ch) = chars.get(i) {
+        match ch {
+            '\\' if chars
+                .get(i + 1)
+                .is_some_and(|next| matches!(next, '$' | '}' | '\\' | ',' | '|')) =>
+            {
+                if first {
+                    out.push(chars[i + 1]);
+                }
+                i += 2;
+            }
+            '|' if chars.get(i + 1) == Some(&'}') => return i + 2,
+            ',' => {
+                first = false;
+                i += 1;
+            }
+            ch => {
+                if first {
+                    out.push(ch);
+                }
+                i += 1;
+            }
+        }
+    }
+    i
+}
+
+/// Where the text after the `}` closing a `${` starts, `i` being inside it: braces nested in
+/// between are counted, escaped ones aren't.
+fn past_closing_brace(chars: &[char], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    while let Some(&ch) = chars.get(i) {
+        i += 1;
+        match ch {
+            '\\' => i += 1,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    i.min(chars.len())
 }
 
 /// A hover's contents as plain text: code fences dropped, rules turned into blank lines,
@@ -765,6 +810,24 @@ mod tests {
                 "fn name(a: u8) {\n\t\n}".to_owned(),
                 "one $5 costs } sel ".to_owned(),
                 "a$ b ${} \\n".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn snippet_tab_stops_should_be_digits_only() {
+        assert_eq!(
+            [
+                plain_snippet("${1}px $1px $0abc ${2:a}b"),
+                plain_snippet("${1|a,b|} ${2|x\\,y,z|}"),
+                plain_snippet("${1/(.*)/${1:/upcase}/} end ${TM_FILENAME/\\./_/g}!"),
+                plain_snippet("a\\,b\\|c ${1:x\\,y}"),
+            ],
+            [
+                "px px abc ab".to_owned(),
+                "a x,y".to_owned(),
+                " end !".to_owned(),
+                "a\\,b\\|c x\\,y".to_owned(),
             ]
         );
     }

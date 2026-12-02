@@ -5,7 +5,7 @@
 use std::{
     ffi::{OsStr, OsString},
     io::{BufRead, BufReader},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::{ffi::OsStringExt, fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -56,22 +56,30 @@ pub fn login_path() -> Option<OsString> {
         thread::sleep(Duration::from_millis(10));
     }
     let _ = child.wait();
-    found.map(OsString::from)
+    found
 }
 
 /// What the shell printed between the two marks. Reading stops at the line holding the
 /// second: a job the profile started in the background may keep the pipe open long after
 /// the shell is done, and waiting for the end of it would stall until the timeout.
-fn marked(reader: impl BufRead) -> Option<String> {
-    for line in reader.lines() {
-        let line = line.ok()?;
-        if let Some(start) = line.find(MARK).map(|at| at + MARK.len())
-            && let Some(len) = line[start..].find(MARK)
+///
+/// Read as bytes: a profile may print text that isn't UTF-8 (a motd, a fortune), and `PATH`
+/// itself may hold such a folder name.
+fn marked(mut reader: impl BufRead) -> Option<OsString> {
+    let mark = MARK.as_bytes();
+    let find = |line: &[u8]| line.windows(mark.len()).position(|window| window == mark);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
+        if let Some(start) = find(&line).map(|at| at + mark.len())
+            && let Some(len) = find(&line[start..])
         {
-            return Some(line[start..start + len].to_owned());
+            return Some(OsString::from_vec(line[start..start + len].to_vec()));
         }
     }
-    None
 }
 
 /// The `PATH` servers are looked up on and started with: the login shell's, then the app's,
@@ -269,7 +277,24 @@ mod tests {
         }
         let printed = format!("motd\n\n{MARK}/a:/b{MARK}\n");
         let reader = BufReader::new(std::io::Read::chain(printed.as_bytes(), Endless));
-        assert_eq!(marked(reader).as_deref(), Some("/a:/b"));
+        assert_eq!(marked(reader).as_deref(), Some(OsStr::new("/a:/b")));
+    }
+
+    #[test]
+    fn marked_should_read_past_text_that_isnt_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let printed = [
+            b"caf\xe9 motd\n\n".as_slice(),
+            MARK.as_bytes(),
+            b"/a:/caf\xe9",
+            MARK.as_bytes(),
+            b"\n",
+        ]
+        .concat();
+        assert_eq!(
+            marked(printed.as_slice()).as_deref(),
+            Some(OsStr::from_bytes(b"/a:/caf\xe9"))
+        );
     }
 
     #[test]
