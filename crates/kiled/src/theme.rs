@@ -133,7 +133,7 @@ impl Theme {
         Self::build(&Colors {
             ansi: [
                 0x1d1f24, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
-                0x5c6370, 0xef7b85, 0xa8d38a, 0xf0cd8a, 0x74bdf7, 0xd48ae8, 0x67c7d2, 0xe6e9ef,
+                0x767f8f, 0xef7b85, 0xa8d38a, 0xf0cd8a, 0x74bdf7, 0xd48ae8, 0x67c7d2, 0xe6e9ef,
             ],
             foreground: 0xd7dae0,
             background: 0x111316,
@@ -143,7 +143,7 @@ impl Theme {
             sidebar: 0x16181db8,
             chrome: 0x16181d,
             text: 0xe3e6eb,
-            muted: 0x7d8490,
+            muted: 0x878e99,
             hover: 0xffffff0f,
             selected: 0xffffff1f,
             accent: 0x6ca8ff,
@@ -167,11 +167,11 @@ impl Theme {
             sidebar: 0xf1efeac8,
             chrome: 0xf1efea,
             text: 0x23262c,
-            muted: 0x7a7f88,
+            muted: 0x60646c,
             hover: 0x0000000d,
             selected: 0x00000017,
             accent: 0x2f6fde,
-            failure: 0xcf3a3a,
+            failure: 0xbb2e2e,
             divider: 0xdcd9d2,
             banner: 0xe9e7e2f2,
         })
@@ -181,7 +181,7 @@ impl Theme {
         Self::build(&Colors {
             ansi: [
                 0x2a303c, 0xd0707a, 0xa3c48c, 0xe4c98a, 0x7fa6d6, 0xb896c8, 0x82c3c9, 0xd4dae6,
-                0x637089, 0xdd8890, 0xb4d29e, 0xedd7a0, 0x95b8e3, 0xc7a9d6, 0x98d1d6, 0xeef1f6,
+                0x7e8aa1, 0xdd8890, 0xb4d29e, 0xedd7a0, 0x95b8e3, 0xc7a9d6, 0x98d1d6, 0xeef1f6,
             ],
             foreground: 0xd4dae6,
             background: 0x1c212b,
@@ -191,7 +191,7 @@ impl Theme {
             sidebar: 0x191d26b8,
             chrome: 0x191d26,
             text: 0xdde3ee,
-            muted: 0x7c8698,
+            muted: 0x8a93a3,
             hover: 0xffffff0f,
             selected: 0xffffff1f,
             accent: 0x88b4e6,
@@ -205,7 +205,7 @@ impl Theme {
         Self::build(&Colors {
             ansi: [
                 0x2b2520, 0xe06c50, 0xa9b665, 0xe3a64f, 0x7daea3, 0xd3869b, 0x89b482, 0xd4c4a8,
-                0x766859, 0xf08a6e, 0xbfcc7c, 0xf0bd6b, 0x95c4b8, 0xe29db0, 0xa2c99a, 0xf2e8d5,
+                0x92816e, 0xf08a6e, 0xbfcc7c, 0xf0bd6b, 0x95c4b8, 0xe29db0, 0xa2c99a, 0xf2e8d5,
             ],
             foreground: 0xe8dcc6,
             background: 0x1d1915,
@@ -215,7 +215,7 @@ impl Theme {
             sidebar: 0x1a1612b8,
             chrome: 0x1a1612,
             text: 0xece2d0,
-            muted: 0x8f8170,
+            muted: 0x988b7b,
             hover: 0xffffff0f,
             selected: 0xffffff1c,
             accent: 0xe8a15a,
@@ -229,7 +229,7 @@ impl Theme {
         Self::build(&Colors {
             ansi: [
                 0x262233, 0xe4708e, 0x8fd1a0, 0xe8c88a, 0x8aa8f0, 0xc09af0, 0x7cc8d8, 0xcbc5dc,
-                0x6b628a, 0xf088a4, 0xa6deb4, 0xf0d6a2, 0xa2baf5, 0xd0b2f6, 0x96d6e3, 0xf1eefa,
+                0x847ba2, 0xf088a4, 0xa6deb4, 0xf0d6a2, 0xa2baf5, 0xd0b2f6, 0x96d6e3, 0xf1eefa,
             ],
             foreground: 0xddd8ea,
             background: 0x17141f,
@@ -239,7 +239,7 @@ impl Theme {
             sidebar: 0x15121cb8,
             chrome: 0x15121c,
             text: 0xe3def0,
-            muted: 0x8a8199,
+            muted: 0x8e869d,
             hover: 0xffffff0f,
             selected: 0xffffff1f,
             accent: 0xb48cff,
@@ -364,6 +364,7 @@ mod tests {
     #[test]
     fn code_colors_should_read_against_the_background() {
         let kinds = [
+            Highlight::Comment,
             Highlight::Keyword,
             Highlight::String,
             Highlight::Number,
@@ -377,6 +378,27 @@ mod tests {
             for kind in kinds {
                 let ratio = contrast(theme.syntax(kind), theme.editor_bg);
                 assert!(ratio >= 4.5, "{name:?} {kind:?}: {ratio:.2}");
+            }
+        }
+    }
+
+    /// WCAG AA (4.5:1) for the secondary text: tab names and folders, the status bar, menu
+    /// shortcuts and details, and errors, on each surface they are drawn on.
+    #[test]
+    fn chrome_text_should_read_against_chrome() {
+        for name in ThemeName::ALL {
+            let theme = Theme::named(name);
+            let grounds = [
+                ("chrome", theme.chrome_bg),
+                ("tab", theme.tab_bg),
+                ("menu", theme.popover_bg),
+                ("editor", theme.editor_bg),
+            ];
+            for (role, color) in [("muted", theme.muted), ("failure", theme.failure)] {
+                for (ground, bg) in grounds {
+                    let ratio = contrast(color, bg);
+                    assert!(ratio >= 4.5, "{name:?} {role} on {ground}: {ratio:.2}");
+                }
             }
         }
     }
