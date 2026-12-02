@@ -240,6 +240,12 @@ pub struct Picker {
     generation: Arc<AtomicU64>,
     /// The generation `matches` were made for.
     ranked: u64,
+    /// The mode `matches` were made for: while files are ranked in the background the old
+    /// matches stay shown, and indices into the commands mean nothing among the files.
+    matched_mode: Mode,
+    /// The selection was moved (an arrow key) since the matches were shown: Enter opens
+    /// that row even while newer matches are being ranked.
+    moved: bool,
     /// Files being ranked off the main thread.
     ranking: Option<Task<()>>,
     selected: usize,
@@ -293,6 +299,8 @@ impl Picker {
             folder_listing: None,
             generation: Arc::new(AtomicU64::new(0)),
             ranked: 0,
+            matched_mode: Mode::Files,
+            moved: false,
             ranking: None,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
@@ -321,10 +329,21 @@ impl Picker {
         if files == self.files {
             return;
         }
+        // The same files, only the listing done (or begun): the matches still hold, and
+        // clearing them to rank again would blank a large folder's list for a moment.
+        if (Arc::ptr_eq(&files.project, &self.files.project) || files.project == self.files.project)
+            && files.recent == self.files.recent
+        {
+            self.files.listing = files.listing;
+            self.files.folder = files.folder;
+            cx.notify();
+            return;
+        }
         self.duplicates = duplicates(&files);
         self.files = files;
         // The matches index the old files; none are shown until the new ones are ranked.
         self.matches.clear();
+        self.moved = false;
         self.update_matches(cx);
     }
 
@@ -366,8 +385,10 @@ impl Picker {
 
     fn update_matches(&mut self, cx: &mut Context<Self>) {
         let generation = self.generation.fetch_add(1, atomic::Ordering::Relaxed) + 1;
-        // Whatever was being ranked is for an older query now.
+        // Whatever was being ranked is for an older query now, and a row picked among the
+        // rows shown was picked for it too.
         self.ranking = None;
+        self.moved = false;
         let text = self.query.read(cx).text().to_owned();
         let (mode, query) = mode_of(&text);
         let matches = match mode {
@@ -381,7 +402,14 @@ impl Picker {
                         &self.duplicates,
                     )
                 } else {
-                    // The matches shown stay until the new ones are in.
+                    // The matches shown stay until the new ones are in, if they are files:
+                    // a command's index would name some unrelated file.
+                    if self.matched_mode != Mode::Files {
+                        self.matches.clear();
+                        self.selected = 0;
+                        self.moved = false;
+                        self.matched_mode = Mode::Files;
+                    }
                     self.rank_in_background(query.to_owned(), generation, cx);
                     self.found = None;
                     self.path_entries.clear();
@@ -420,7 +448,7 @@ impl Picker {
             self.found = None;
             self.path_entries.clear();
         }
-        self.apply(generation, matches, cx);
+        self.apply(generation, mode, matches, cx);
     }
 
     /// Scores the files against `query` off the main thread, the result applied only if
@@ -437,7 +465,9 @@ impl Picker {
         });
         self.ranking = Some(cx.spawn(async move |this, cx| {
             if let Some(matches) = ranked.await {
-                let _ = this.update(cx, |this, cx| this.apply(generation, matches, cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.apply(generation, Mode::Files, matches, cx);
+                });
             }
         }));
     }
@@ -465,11 +495,12 @@ impl Picker {
         self.ranked != self.generation.load(atomic::Ordering::Relaxed)
     }
 
-    /// Shows `matches`, made for `generation`, from the top; dropped if the query or the
-    /// files changed since.
+    /// Shows `matches`, made for `generation` in `mode`, from the top; dropped if the query
+    /// or the files changed since.
     fn apply(
         &mut self,
         generation: u64,
+        mode: Mode,
         matches: Vec<(usize, Vec<usize>)>,
         cx: &mut Context<Self>,
     ) {
@@ -478,6 +509,8 @@ impl Picker {
         }
         self.matches = matches;
         self.ranked = generation;
+        self.matched_mode = mode;
+        self.moved = false;
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
@@ -518,6 +551,7 @@ impl Picker {
         self.selected = (self.selected.cast_signed() + by)
             .rem_euclid(count)
             .unsigned_abs();
+        self.moved = true;
         let strategy = if by > 0 {
             ScrollStrategy::Bottom
         } else {
@@ -530,10 +564,13 @@ impl Picker {
     fn confirm(&mut self, cx: &mut Context<Self>) {
         let text = self.query.read(cx).text().to_owned();
         let (mode, query) = mode_of(&text);
-        if mode == Mode::Files && self.is_ranking() {
-            let current = self.generation.load(atomic::Ordering::Relaxed);
-            // Enter before the ranking is in: rank now, so it opens the best match for
-            // what was typed, not for the query before.
+        // Enter before the ranking is in: rank now, so it opens the best match for what was
+        // typed, not for the query before; unless a row was picked among those shown.
+        let picked = self.moved && self.selected < self.matches.len();
+        if mode == Mode::Files && self.is_ranking() && !picked {
+            // A new generation first, so the ranking under way stops early and can't land
+            // after this one.
+            let current = self.generation.fetch_add(1, atomic::Ordering::Relaxed) + 1;
             let matches = rank(
                 query,
                 &self.files.recent,
@@ -541,7 +578,7 @@ impl Picker {
                 &self.duplicates,
             );
             self.ranking = None;
-            self.apply(current, matches, cx);
+            self.apply(current, Mode::Files, matches, cx);
         }
         let chosen = match mode {
             // With no file open there is no line to go to.
@@ -589,8 +626,10 @@ impl Picker {
         }
     }
 
+    /// A row clicked: that row, the one seen, even while newer matches are being ranked.
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index;
+        self.moved = true;
         self.confirm(cx);
     }
 
@@ -1061,7 +1100,7 @@ mod tests {
         assert_ne!(matches.len(), 0);
         // A ranking finishing late, for an older query, is dropped.
         picker.update(cx, |picker, cx| {
-            picker.apply(generation - 1, vec![(0, Vec::new())], cx);
+            picker.apply(generation - 1, Mode::Files, vec![(0, Vec::new())], cx);
         });
         assert_eq!(
             picker.read_with(cx, |picker, _| picker.matches.clone()),
@@ -1351,5 +1390,114 @@ mod tests {
                 vec![2, 3, 4, 5]
             )
         );
+    }
+
+    /// Enough files to be ranked off the main thread, half `alpha`, half `beta`.
+    fn many_files() -> Vec<PathBuf> {
+        (0..BACKGROUND_FROM)
+            .map(|at| {
+                PathBuf::from(format!(
+                    "src/{}{at}.rs",
+                    if at % 2 == 0 { "alpha" } else { "beta" }
+                ))
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_row_picked_while_ranking_should_open_that_row(cx: &mut TestAppContext) {
+        let (picker, events, cx) = picker("", many_files(), 1, cx);
+        type_query(&picker, "alpha", cx);
+        cx.run_until_parked();
+        // Typed on, the ranking not in yet: the rows shown are still `alpha`'s.
+        type_query(&picker, "4", cx);
+        let shown: Vec<PathBuf> = picker.read_with(cx, |picker, _| {
+            picker
+                .matches
+                .iter()
+                .take(3)
+                .filter_map(|(index, _)| picker.candidate(*index).cloned())
+                .collect()
+        });
+        picker.update(cx, |picker, cx| picker.choose(2, cx));
+        // An arrow, then Enter: the row moved to.
+        type_query(&picker, "2", cx);
+        let moved_to: Vec<PathBuf> = picker.update(cx, |picker, cx| {
+            picker.step(1, cx);
+            picker
+                .matches
+                .get(picker.selected)
+                .and_then(|(index, _)| picker.candidate(*index).cloned())
+                .into_iter()
+                .collect()
+        });
+        picker.update(cx, Picker::confirm);
+        assert_eq!(
+            events.borrow().as_slice(),
+            [
+                PickerEvent::Open(shown[2].clone()),
+                PickerEvent::Open(moved_to[0].clone())
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn commands_shown_should_not_stand_for_files_while_ranking(cx: &mut TestAppContext) {
+        let (picker, events, cx) = picker(">", many_files(), 1, cx);
+        let commands = picker.read_with(cx, |picker, _| picker.matches.len());
+        // From the commands to the files: a ranking starts, and the commands' rows go.
+        picker.update(cx, |picker, cx| {
+            picker.query.update(cx, |field, cx| field.set_text("", cx));
+            picker
+                .query
+                .update(cx, |field, cx| field.type_text("alpha", cx));
+        });
+        let (stale, rows) = picker.update(cx, |picker, _| {
+            (picker.matches.len(), picker.rows(Mode::Files))
+        });
+        picker.update(cx, |picker, cx| {
+            picker.step(1, cx);
+            picker.confirm(cx);
+        });
+        assert!(commands > 0);
+        assert_eq!((stale, rows.len()), (0, 0));
+        // Nothing was picked among stale rows: Enter ranks and opens the best match.
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [PickerEvent::Open(path)] if path.to_string_lossy().contains("alpha")
+        ));
+    }
+
+    #[gpui::test]
+    fn enter_while_ranking_should_outlast_the_ranking(cx: &mut TestAppContext) {
+        let (picker, _, cx) = picker("", many_files(), 1, cx);
+        type_query(&picker, "beta", cx);
+        let before = picker.read_with(cx, |picker, _| {
+            picker.generation.load(atomic::Ordering::Relaxed)
+        });
+        picker.update(cx, Picker::confirm);
+        let after = picker.read_with(cx, |picker, _| {
+            picker.generation.load(atomic::Ordering::Relaxed)
+        });
+        // The ranking under way was for `before`: it gives up rather than land later.
+        assert!(after > before);
+    }
+
+    #[gpui::test]
+    fn the_listing_ending_should_keep_the_rows(cx: &mut TestAppContext) {
+        let (picker, _, cx) = picker("", many_files(), 1, cx);
+        type_query(&picker, "alpha", cx);
+        cx.run_until_parked();
+        let (before, mut files) = picker.read_with(cx, |picker, _| {
+            (picker.matches.clone(), picker.files.clone())
+        });
+        files.listing = !files.listing;
+        picker.update(cx, |picker, cx| picker.set_files(files, cx));
+        // At once, without waiting for a ranking.
+        let (after, listing) = picker.read_with(cx, |picker, _| {
+            (picker.matches.clone(), picker.files.listing)
+        });
+        assert_ne!(before.len(), 0);
+        assert_eq!((after, listing), (before, true));
     }
 }

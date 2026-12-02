@@ -448,7 +448,7 @@ impl Editor {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if !this.doc.is_current(revision) {
+                if !pulled_still_fit(&this.doc, revision) {
                     return;
                 }
                 if let Some(list) = protocol::pulled_diagnostics(&result) {
@@ -1027,6 +1027,14 @@ fn label_piece(text: String, matched: bool, colors: PopoverColors) -> AnyElement
         .into_any_element()
 }
 
+/// Whether pulled diagnostics asked for at `revision` still fit the text: nothing was
+/// edited since. Unlike a completion's or a format's edits they may land during an IME
+/// composition, since setting them maps their positions past the preedit; checking
+/// [`Document::is_current`] instead would drop every pull made while composing.
+fn pulled_still_fit(doc: &Document, revision: u64) -> bool {
+    doc.revision() == revision
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, Task, TestAppContext, VisualTestContext};
@@ -1223,6 +1231,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(4..4, "!\n".to_owned())]
         );
+    }
+
+    #[test]
+    fn pulled_diagnostics_should_land_during_a_composition_but_not_after_an_edit() {
+        let mut doc = Document::new("ab", None, Indent::default());
+        let revision = doc.revision();
+        doc.set_selections(Selections::single(Selection::cursor(1)));
+        doc.set_marked(None, "zh", None);
+        let composing = pulled_still_fit(&doc, revision);
+        doc.commit_marked();
+        assert_eq!((composing, pulled_still_fit(&doc, revision)), (true, false));
     }
 
     fn text_edit(start: u32, end: u32, text: &str) -> TextEdit {

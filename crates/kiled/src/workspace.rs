@@ -21,7 +21,10 @@ use gpui::{
     Stateful, StyleRefinement, Subscription, Task, WeakEntity, Window, actions, anchored, div,
     prelude::*, px,
 };
-use kiled_core::files;
+use kiled_core::{
+    document::LONG_LINE,
+    files::{self, DiskState},
+};
 
 use crate::{
     config,
@@ -375,17 +378,22 @@ impl Workspace {
                 this.push_notice(message.clone(), Level::Warning, cx);
             }),
             cx.subscribe_in(&tree, window, Self::on_tree_event),
-            // Escape clears the notices besides whatever else it does (closing the find bar,
-            // collapsing cursors): watched rather than bound, so it isn't taken from those.
+            // Escape clears the info notices besides whatever else it does (closing the find
+            // bar, collapsing cursors): watched rather than bound, so it isn't taken from
+            // those. Warnings and errors stay until their × is clicked: an Escape meant for
+            // the find bar mustn't wipe a failed save unread.
             cx.observe_keystrokes({
                 let own = window.window_handle();
                 move |this, event, window, cx| {
                     if window.window_handle() == own
                         && event.keystroke.key == "escape"
                         && !event.keystroke.modifiers.modified()
-                        && !this.notices.is_empty()
+                        && this
+                            .notices
+                            .iter()
+                            .any(|notice| notice.level == Level::Info)
                     {
-                        this.notices.clear();
+                        this.notices.retain(|notice| notice.level != Level::Info);
                         cx.notify();
                     }
                 }
@@ -676,7 +684,7 @@ impl Workspace {
             }
             return self.editors.get(index).cloned();
         }
-        let (text, stamp) = match files::load(path) {
+        let loaded = match files::load_file(path) {
             Ok(loaded) => loaded,
             Err(err) => {
                 let name = path
@@ -688,9 +696,38 @@ impl Workspace {
         };
         let lsp = self.lsp.clone();
         let path = path.to_owned();
+        let files::Loaded {
+            text,
+            stamp,
+            target,
+        } = loaded;
         let editor = cx.new(|cx| Editor::new(Some(path), &text, Some(stamp), 0, lsp, window, cx));
         let folder = self.folder.clone();
-        editor.update(cx, |editor, cx| editor.attach_server(folder.as_deref(), cx));
+        // Where its symlinks led as read: the first save refuses to follow a link changed
+        // meanwhile, as later ones do.
+        let (notice, long_lines, name) = editor.update(cx, |editor, cx| {
+            editor.set_target(target);
+            editor.attach_server(folder.as_deref(), cx);
+            (
+                editor.open_notice(),
+                // Only a file that would be highlighted loses something.
+                editor.language().is_some() && editor.document().has_long_lines(),
+                file_name_of(editor),
+            )
+        });
+        if let Some(notice) = notice {
+            self.push_notice(notice, Level::Warning, cx);
+        }
+        if long_lines {
+            self.push_notice(
+                format!(
+                    "Syntax highlighting is off: {name} has a line over {} characters.",
+                    group_thousands(LONG_LINE)
+                ),
+                Level::Info,
+                cx,
+            );
+        }
         let index = self.insert_editor(editor.clone(), window, cx);
         if activate {
             self.activate(index, window, cx);
@@ -1133,7 +1170,7 @@ impl Workspace {
                 .map(Path::to_owned)
                 .or(folder.clone())
                 .unwrap_or_else(home);
-            let name = editor.read(cx).title();
+            let name = save_as_name(editor.read(cx));
             let chosen = cx.prompt_for_new_path(&directory, Some(&name));
             cx.spawn_in(window, async move |this, cx| {
                 let Ok(Ok(Some(path))) = chosen.await else {
@@ -1573,17 +1610,34 @@ impl Workspace {
         self.tree.update(cx, FileTree::refresh);
         self.scan_project(cx);
         for editor in self.editors.clone() {
-            let (changed, dirty, conflict, title) = {
+            let was = editor.read(cx).title();
+            let state = editor.update(cx, Editor::check_disk);
+            let (dirty, conflict, title, name) = {
                 let editor = editor.read(cx);
                 (
-                    editor.changed_on_disk(),
                     editor.is_dirty(),
                     editor.conflict,
                     editor.title(),
+                    file_name_of(editor),
                 )
             };
-            if !changed {
-                continue;
+            match state {
+                DiskState::Unchanged => continue,
+                // Told once, when the title turns to "(deleted)"; the tab stays unsaved
+                // until it is saved (which writes the file again) or closed (which asks).
+                DiskState::Missing => {
+                    if title != was {
+                        self.push_notice(
+                            format!(
+                                "{name} was deleted on disk. Its contents are still here; save to write it again."
+                            ),
+                            Level::Warning,
+                            cx,
+                        );
+                    }
+                    continue;
+                }
+                DiskState::Changed => {}
             }
             if dirty {
                 if !conflict {
@@ -1661,8 +1715,18 @@ impl Workspace {
             level,
             config,
         });
-        let excess = self.notices.len().saturating_sub(MAX_NOTICES);
-        self.notices.drain(..excess);
+        // Over the cap, an older notice gives way: an info one first, then a warning, an
+        // error last, so a routine message never pushes out a failure. The new one stays.
+        while self.notices.len() > MAX_NOTICES {
+            let older = &self.notices[..self.notices.len() - 1];
+            let Some(at) = [Level::Info, Level::Warning, Level::Error]
+                .into_iter()
+                .find_map(|level| older.iter().position(|notice| notice.level == level))
+            else {
+                break;
+            };
+            self.notices.remove(at);
+        }
         if level == Level::Info {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(INFO_NOTICE_LIFETIME).await;
@@ -1815,6 +1879,12 @@ impl Workspace {
     }
 
     fn open_picker(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // With no file open there is no line to go to: say so rather than open a box that
+        // can't do anything.
+        if prefix == ":" && self.active_editor().is_none() {
+            self.push_notice("Open a file to go to a line.", Level::Info, cx);
+            return;
+        }
         if let Some(picker) = self.picker.clone() {
             // Pressed again, the box steps down its list, as VS Code's does; another
             // box's key turns it into that box.
@@ -1861,6 +1931,15 @@ impl Workspace {
                 self.context_menu_prev_focus = Some(editor.focus_handle(cx));
             }
         }
+        // What had focus may be gone meanwhile: the explorer hidden (Cmd-B), the editor
+        // closed. Then the keys go to the editor in front instead.
+        let prev = prev.filter(|prev| {
+            (self.sidebar && *prev == self.tree.focus_handle(cx))
+                || self
+                    .editors
+                    .iter()
+                    .any(|editor| editor.focus_handle(cx) == *prev)
+        });
         if own.contains_focused(window, cx) || window.focused(cx).is_none() {
             match prev.filter(|_| !to_editor) {
                 Some(prev) => window.focus(&prev),
@@ -2083,6 +2162,37 @@ fn report(
         }
         Err(_) => false,
     }
+}
+
+/// The editor's file name, for notices: unlike the title, never with "(deleted)".
+fn file_name_of(editor: &Editor) -> String {
+    editor.path().map_or_else(
+        || editor.title().to_string(),
+        |path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        },
+    )
+}
+
+/// The name Save As suggests: the file's own, or "Untitled-N" for a new one.
+fn save_as_name(editor: &Editor) -> SharedString {
+    file_name_of(editor).into()
+}
+
+/// `20000` as `20,000`.
+fn group_thousands(number: usize) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 fn home() -> PathBuf {
@@ -4018,12 +4128,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_notice_should_close_on_its_own_cross_and_all_on_escape(cx: &mut TestAppContext) {
+    fn a_notice_should_close_on_its_own_cross_and_info_ones_on_escape(cx: &mut TestAppContext) {
         let dir = scratch("notice-dismiss");
         let (workspace, cx) = workspace(one_file(&dir), cx);
         let first = workspace.update(cx, |this, cx| {
             this.push_notice("first", Level::Error, cx);
             this.push_notice("second", Level::Error, cx);
+            this.push_notice("hint", Level::Info, cx);
             this.notices[0].id
         });
         cx.run_until_parked();
@@ -4038,10 +4149,15 @@ mod tests {
             this.active_editor()
                 .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
         });
+        // Escape is routine (the find bar, extra cursors): an unread error outlives it.
         cx.simulate_keystrokes("escape");
         assert_eq!(
             (after_click, editor_focused, notice_texts(&workspace, cx)),
-            (vec!["second".to_owned()], true, vec![])
+            (
+                vec!["second".to_owned(), "hint".to_owned()],
+                true,
+                vec!["second".to_owned()]
+            )
         );
     }
 
@@ -4113,5 +4229,209 @@ mod tests {
                     .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
         });
         assert_eq!((menu_focused, editor_focused), (true, true));
+    }
+
+    #[gpui::test]
+    fn the_cap_should_drop_info_then_warnings_before_errors(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(Launch::default(), cx);
+        workspace.update(cx, |this, cx| {
+            this.push_notice("save failed", Level::Error, cx);
+            this.push_notice("warning 1", Level::Warning, cx);
+            this.push_notice("hint", Level::Info, cx);
+            this.push_notice("warning 2", Level::Warning, cx);
+            this.push_notice("open failed", Level::Error, cx);
+            // Over the cap: the hint goes, then the oldest warning.
+            this.push_notice("warning 3", Level::Warning, cx);
+            this.push_notice("warning 4", Level::Warning, cx);
+        });
+        assert_eq!(
+            notice_texts(&workspace, cx),
+            [
+                "save failed",
+                "warning 2",
+                "open failed",
+                "warning 3",
+                "warning 4"
+            ]
+        );
+    }
+
+    fn active_state(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> (String, bool) {
+        workspace.read_with(cx, |this, cx| {
+            this.active_editor()
+                .map_or_else(Default::default, |editor| {
+                    let editor = editor.read(cx);
+                    (editor.title().to_string(), editor.is_dirty())
+                })
+        })
+    }
+
+    #[gpui::test]
+    fn a_file_deleted_on_disk_should_leave_its_tab_unsaved_and_say_so(cx: &mut TestAppContext) {
+        let dir = scratch("deleted");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+        workspace.update_in(cx, Workspace::on_activated);
+        // Told once, not at every return to the window.
+        workspace.update_in(cx, Workspace::on_activated);
+        let state = active_state(&workspace, cx);
+        let notices = notice_texts(&workspace, cx);
+        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let open = workspace.read_with(cx, |this, _| this.editors.len());
+        assert_eq!(
+            (state, notices, open),
+            (
+                ("notes.txt (deleted)".to_owned(), true),
+                vec![
+                    "notes.txt was deleted on disk. Its contents are still here; save to write it again."
+                        .to_owned()
+                ],
+                1
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn a_symlink_changed_after_opening_should_refuse_the_first_save(cx: &mut TestAppContext) {
+        let dir = scratch("symlink");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(dir.join("a.txt"), &link).unwrap();
+        let (workspace, cx) = workspace(
+            Launch {
+                files: vec![SavedFile {
+                    path: link.clone(),
+                    line: 1,
+                    column: 1,
+                }],
+                ..Launch::default()
+            },
+            cx,
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.join("b.txt"), &link).unwrap();
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("cmd-s");
+        cx.run_until_parked();
+        // The link now leads to a file that differs from the one read: asked first.
+        if cx.has_pending_prompt() {
+            cx.simulate_prompt_answer("Overwrite");
+            cx.run_until_parked();
+        }
+        let (_, dirty) = active_state(&workspace, cx);
+        let refused = notice_texts(&workspace, cx)
+            .iter()
+            .any(|notice| notice.starts_with("Can't save"));
+        assert_eq!(
+            (
+                std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+                std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+                dirty,
+                refused
+            ),
+            ("a\n".to_owned(), "b\n".to_owned(), true, true)
+        );
+    }
+
+    #[gpui::test]
+    fn opening_should_tell_of_mixed_line_endings_and_long_lines(cx: &mut TestAppContext) {
+        let dir = scratch("open-notices");
+        std::fs::write(dir.join("mixed.txt"), "a\r\nb\n").unwrap();
+        let long = format!("fn main() {{}} // {}\n", "x".repeat(LONG_LINE));
+        std::fs::write(dir.join("long.rs"), long).unwrap();
+        let (workspace, cx) = workspace(Launch::default(), cx);
+        workspace.update_in(cx, |this, window, cx| {
+            this.open_path(&dir.join("mixed.txt"), true, window, cx);
+            this.open_path(&dir.join("long.rs"), true, window, cx);
+            // Already open: nothing is told again.
+            this.open_path(&dir.join("mixed.txt"), true, window, cx);
+        });
+        let notices = notice_texts(&workspace, cx);
+        let levels = workspace.read_with(cx, |this, _| {
+            this.notices
+                .iter()
+                .map(|notice| notice.level)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            (notices.len(), levels),
+            (2, vec![Level::Warning, Level::Info])
+        );
+        assert!(notices[0].starts_with("mixed.txt had mixed line endings"));
+        assert_eq!(
+            notices[1],
+            "Syntax highlighting is off: long.rs has a line over 20,000 characters."
+        );
+    }
+
+    #[gpui::test]
+    fn save_as_should_suggest_the_file_name_without_deleted(cx: &mut TestAppContext) {
+        let dir = scratch("save-as-name");
+        let (workspace, cx) = workspace(one_file(&dir), cx);
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+        workspace.update_in(cx, Workspace::on_activated);
+        cx.simulate_keystrokes("cmd-n");
+        let names = workspace.read_with(cx, |this, cx| {
+            this.editors
+                .iter()
+                .map(|editor| {
+                    let editor = editor.read(cx);
+                    (editor.title().to_string(), save_as_name(editor).to_string())
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            names,
+            [
+                ("notes.txt (deleted)".to_owned(), "notes.txt".to_owned()),
+                ("Untitled-1".to_owned(), "Untitled-1".to_owned())
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn escape_in_the_picker_should_not_focus_a_hidden_explorer(cx: &mut TestAppContext) {
+        let dir = scratch("picker-hidden-explorer");
+        let (workspace, cx) = workspace(
+            Launch {
+                folder: Some(dir.clone()),
+                sidebar: true,
+                ..one_file(&dir)
+            },
+            cx,
+        );
+        cx.simulate_keystrokes("cmd-shift-e cmd-p");
+        workspace.update_in(cx, Workspace::toggle_sidebar);
+        cx.simulate_keystrokes("escape");
+        let editor_focused = workspace.update_in(cx, |this, window, cx| {
+            this.picker.is_none()
+                && !this.sidebar
+                && this
+                    .active_editor()
+                    .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
+        });
+        assert!(editor_focused);
+    }
+
+    #[gpui::test]
+    fn go_to_line_with_no_file_open_should_say_so_and_not_open(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(Launch::default(), cx);
+        workspace.update_in(cx, |this, window, cx| this.open_picker(":", window, cx));
+        let opened = workspace.read_with(cx, |this, _| this.picker.is_some());
+        assert_eq!(
+            (opened, notice_texts(&workspace, cx)),
+            (false, vec!["Open a file to go to a line.".to_owned()])
+        );
+    }
+
+    #[test]
+    fn thousands_should_be_grouped() {
+        assert_eq!(
+            [1, 999, 1_000, 20_000, 1_234_567].map(group_thousands),
+            ["1", "999", "1,000", "20,000", "1,234,567"]
+        );
     }
 }

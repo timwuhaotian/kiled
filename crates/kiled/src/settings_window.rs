@@ -104,18 +104,19 @@ impl SettingsWindow {
                 }
             }),
         ];
-        let mut this = Self {
+        // The shortcuts in effect, as the last config reload resolved them: what the menus
+        // and the picker show too, without reading `keymap.toml` again.
+        let keys = config::keymap_table(cx).to_vec();
+        Self {
             focus_handle: cx.focus_handle(),
             file,
             font_family,
-            keys: Vec::new(),
+            keys,
             recording: None,
             recorder: None,
             error,
             _subscriptions: subscriptions,
-        };
-        this.load_keys();
-        this
+        }
     }
 
     fn write(&mut self, key: &str, value: &toml::Value, cx: &mut Context<Self>) {
@@ -152,7 +153,8 @@ impl SettingsWindow {
         field.update(cx, |field, cx| field.set_text(&shown, cx));
     }
 
-    /// `keymap.toml` resolved over the defaults.
+    /// `keymap.toml` resolved over the defaults, read again right after it was rewritten
+    /// here: the reload that updates [`config::keymap_table`] comes later.
     fn load_keys(&mut self) {
         match config::read_keymap() {
             Ok(text) => self.keys = keymap::resolve(text.as_deref()).0,
