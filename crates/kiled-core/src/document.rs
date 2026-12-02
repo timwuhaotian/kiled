@@ -56,6 +56,14 @@ const UNDO_ENTRIES: usize = 10_000;
 /// steps; the newest is kept whatever its size.
 const UNDO_BYTES: usize = 64 * 1024 * 1024;
 
+/// At most this many anchors are kept, the oldest dropped first: a caller that never
+/// releases its anchors can't grow the table (and the work every edit does on it) forever.
+const MAX_ANCHORS: usize = 4096;
+
+/// A place in the text that moves with edits: see [`Document::anchor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AnchorId(u64);
+
 /// What an edit was, for grouping undo steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditKind {
@@ -264,6 +272,14 @@ pub struct Document {
     next_revision: u64,
     lsp_log: Vec<LspChange>,
     diagnostics: Vec<Diagnostic>,
+    /// Places handed out by [`Self::anchor`], sorted by offset, moved by every edit.
+    anchors: Vec<(AnchorId, usize)>,
+    next_anchor: u64,
+    /// Closers the editor typed itself after an opener (offsets, sorted): only these are
+    /// typed over or deleted with their opener, as VS Code's `autoClosingOvertype` and
+    /// `autoClosingDelete` ("auto") have it. A closer stops counting once edited, or once no
+    /// cursor is on its line.
+    auto_closers: Vec<usize>,
     /// IME preedit: in the text, but in neither the undo history nor the server's log until
     /// it is committed.
     marked: Option<Range<usize>>,
@@ -309,6 +325,9 @@ impl Document {
             next_revision: 1,
             lsp_log: Vec::new(),
             diagnostics: Vec::new(),
+            anchors: Vec::new(),
+            next_anchor: 0,
+            auto_closers: Vec::new(),
             marked: None,
             mixed,
             long_lines: false,
@@ -358,6 +377,94 @@ impl Document {
             ..*selection
         });
         self.selections = selections;
+        self.keep_closers_near_cursors();
+    }
+
+    /// Drops the auto-inserted closers on lines no cursor is on: once the cursor has left,
+    /// a closer is just text, as VS Code forgets them.
+    fn keep_closers_near_cursors(&mut self) {
+        if self.auto_closers.is_empty() {
+            return;
+        }
+        let rope = &self.rope;
+        // Selections are sorted and don't overlap, so their heads, and lines, are sorted.
+        let lines: Vec<usize> = self
+            .selections
+            .iter()
+            .map(|selection| rope.char_to_line(selection.head))
+            .collect();
+        let len = rope.len_chars();
+        self.auto_closers
+            .retain(|&at| at < len && lines.binary_search(&rope.char_to_line(at)).is_ok());
+    }
+
+    /// The closers the editor typed itself and still tracks (offsets, sorted): the ones
+    /// typing the closer steps over and Backspace deletes with their opener.
+    #[must_use]
+    pub fn auto_closers(&self) -> &[usize] {
+        &self.auto_closers
+    }
+
+    /// Whether the char at `offset` is a closer the editor typed itself.
+    #[must_use]
+    pub fn is_auto_closer(&self, offset: usize) -> bool {
+        self.auto_closers.binary_search(&offset).is_ok()
+    }
+
+    /// Notes the chars at `offsets` as closers the editor just typed itself.
+    pub fn track_auto_closers(&mut self, offsets: impl IntoIterator<Item = usize>) {
+        let len = self.rope.len_chars();
+        self.auto_closers
+            .extend(offsets.into_iter().filter(|&at| at < len));
+        self.auto_closers.sort_unstable();
+        self.auto_closers.dedup();
+        self.keep_closers_near_cursors();
+    }
+
+    /// Stops tracking the closer at `offset`: it was typed over.
+    pub fn untrack_auto_closer(&mut self, offset: usize) {
+        if let Ok(index) = self.auto_closers.binary_search(&offset) {
+            self.auto_closers.remove(index);
+        }
+    }
+
+    /// A handle on `offset` (clamped into the text) that follows the text through every
+    /// later edit, undo and redo, as diagnostics do: text inserted right at it goes before it
+    /// (it sticks to the char after it), and when the text around it is replaced it goes to
+    /// the end of the replacement (for a deletion, where the text was). [`Self::resolve`]
+    /// says where it is now. Release it when done; past [`MAX_ANCHORS`] the oldest go.
+    pub fn anchor(&mut self, offset: usize) -> AnchorId {
+        let id = AnchorId(self.next_anchor);
+        self.next_anchor += 1;
+        let offset = offset.min(self.rope.len_chars());
+        if self.anchors.len() >= MAX_ANCHORS
+            && let Some(oldest) = self
+                .anchors
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (id, _))| *id)
+                .map(|(index, _)| index)
+        {
+            self.anchors.remove(oldest);
+        }
+        let at = self.anchors.partition_point(|(_, other)| *other <= offset);
+        self.anchors.insert(at, (id, offset));
+        id
+    }
+
+    /// Where `anchor` is now; `None` once it was released, or dropped as one of the oldest
+    /// past [`MAX_ANCHORS`].
+    #[must_use]
+    pub fn resolve(&self, anchor: AnchorId) -> Option<usize> {
+        self.anchors
+            .iter()
+            .find(|(id, _)| *id == anchor)
+            .map(|(_, offset)| *offset)
+    }
+
+    /// Forgets `anchor`; resolving it gives `None` from now on.
+    pub fn release(&mut self, anchor: AnchorId) {
+        self.anchors.retain(|(id, _)| *id != anchor);
     }
 
     /// Saved with.
@@ -631,6 +738,32 @@ impl Document {
                 diagnostic.range = start..end.max(start);
             }
         }
+        if !self.anchors.is_empty() {
+            // Sorted, and mapping keeps them so, in one pass.
+            let offsets: Vec<usize> = self.anchors.iter().map(|(_, offset)| *offset).collect();
+            let mapped = edit::map_sorted(changes, &offsets, Bias::After);
+            for ((_, offset), mapped) in self.anchors.iter_mut().zip(mapped) {
+                *offset = mapped;
+            }
+        }
+        if !self.auto_closers.is_empty() {
+            // A closer a change touches is no longer the one the editor typed. Changes and
+            // closers are both sorted: a change ending at or before a closer can't touch it
+            // or any later one.
+            let mut next = 0;
+            self.auto_closers.retain(|&at| {
+                while changes
+                    .get(next)
+                    .is_some_and(|change| change.range.end <= at)
+                {
+                    next += 1;
+                }
+                changes
+                    .get(next)
+                    .is_none_or(|change| change.range.start > at)
+            });
+            self.auto_closers = edit::map_sorted(changes, &self.auto_closers, Bias::After);
+        }
         inverse
     }
 
@@ -705,6 +838,8 @@ impl Document {
             return false;
         };
         self.undo_bytes -= entry.bytes;
+        // An undone or redone closer is text from the history, not one just typed.
+        self.auto_closers.clear();
         for step in entry.steps.iter().rev() {
             self.apply(&step.inverse, true);
         }
@@ -725,6 +860,7 @@ impl Document {
         let Some(mut entry) = self.redo.pop() else {
             return false;
         };
+        self.auto_closers.clear();
         for step in &entry.steps {
             self.apply(&step.forward, true);
         }
@@ -1672,5 +1808,79 @@ mod tests {
         let opened = doc.had_mixed_endings();
         doc.reload("a\nb\n");
         assert_eq!((opened, doc.had_mixed_endings()), (true, false));
+    }
+
+    /// Replaces `range` with `text` as one edit, leaving the cursor where it was.
+    fn edit_at(doc: &mut Document, range: Range<usize>, text: &str) {
+        doc.transact(
+            vec![Change {
+                range,
+                text: text.into(),
+            }],
+            EditKind::Other,
+            |_, before| before.clone(),
+        );
+    }
+
+    #[test]
+    fn anchors_should_follow_the_text_through_edits_and_undo() {
+        let mut doc = doc("one two three\n");
+        let two = doc.anchor(4);
+        let three = doc.anchor(8);
+        // Text in front shifts both; text inserted right at one goes before it.
+        edit_at(&mut doc, 0..0, ">> ");
+        edit_at(&mut doc, 7..7, "2=");
+        assert_eq!((doc.resolve(two), doc.resolve(three)), (Some(9), Some(13)));
+        // Deleting the text around one leaves it where the text was.
+        edit_at(&mut doc, 8..14, "");
+        assert_eq!((doc.resolve(two), doc.resolve(three)), (Some(8), Some(8)));
+        // Undo puts the text back in front of them: they follow the text after them.
+        doc.undo();
+        assert_eq!(doc.resolve(two), Some(14));
+        doc.release(two);
+        assert_eq!((doc.resolve(two), doc.resolve(three)), (None, Some(14)));
+    }
+
+    #[test]
+    fn anchors_past_the_cap_should_drop_the_oldest() {
+        let mut doc = doc("abc");
+        let first = doc.anchor(3);
+        let second = doc.anchor(0);
+        for _ in 2..MAX_ANCHORS {
+            doc.anchor(1);
+        }
+        assert_eq!(doc.resolve(first), Some(3));
+        let last = doc.anchor(9);
+        assert_eq!(
+            (doc.resolve(first), doc.resolve(second), doc.resolve(last)),
+            (None, Some(0), Some(3))
+        );
+        assert_eq!(doc.anchors.len(), MAX_ANCHORS);
+    }
+
+    #[test]
+    fn auto_closers_should_move_with_edits_and_go_when_edited_or_left() {
+        let mut doc = doc("f()\ng()\n");
+        doc.set_selections(Selections::single(Selection::cursor(2)));
+        doc.track_auto_closers([2, 6]);
+        // The closer on a line without a cursor isn't kept.
+        assert_eq!(doc.auto_closers(), [2]);
+        edit_at(&mut doc, 0..0, "x");
+        doc.set_selections(Selections::single(Selection::cursor(3)));
+        assert!(doc.is_auto_closer(3));
+        // Typing right before it keeps it, past the text.
+        edit_at(&mut doc, 3..3, "a");
+        assert_eq!(doc.auto_closers(), [4]);
+        // Replacing it makes it the user's.
+        edit_at(&mut doc, 4..5, ")");
+        assert_eq!(doc.auto_closers(), [0usize; 0]);
+        // So does the cursor leaving its line, and undo.
+        doc.track_auto_closers([4]);
+        doc.set_selections(Selections::single(Selection::cursor(7)));
+        assert_eq!(doc.auto_closers(), [0usize; 0]);
+        doc.set_selections(Selections::single(Selection::cursor(3)));
+        doc.track_auto_closers([4]);
+        doc.undo();
+        assert_eq!(doc.auto_closers(), [0usize; 0]);
     }
 }

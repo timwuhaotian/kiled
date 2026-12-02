@@ -216,7 +216,8 @@ fn outdented(indent: &str, unit: Indent) -> String {
 }
 
 /// Types one char as VS Code does: brackets and the language's quotes close themselves
-/// before blanks and closers, wrap a selection, and are typed over when already there; a
+/// before blanks and closers, wrap a selection, and a closer the editor typed itself is
+/// typed over (one the user typed, or that was in the file, is not: VS Code's "auto"); a
 /// closing bracket on a blank line outdents it, in a language that indents after its opener.
 pub fn type_char(doc: &mut Document, ch: char) -> bool {
     let quotes = doc.language().map_or("", |language| language.quotes);
@@ -229,25 +230,39 @@ pub fn type_char(doc: &mut Document, ch: char) -> bool {
     });
     let unit = doc.indent();
     let rope = doc.rope();
-    let type_over = is_closer(ch, quotes)
-        && doc
-            .selections()
-            .iter()
-            .all(|selection| selection.is_empty() && char_at(rope, selection.head) == Some(ch));
-    if type_over {
+    // Usually empty, and never more than a few per cursor.
+    let closers = doc.auto_closers().to_vec();
+    let skip = is_closer(ch, quotes);
+    let steps_over = |rope: &Rope, selection: &Selection| {
+        skip && selection.is_empty()
+            && char_at(rope, selection.head) == Some(ch)
+            && closers.binary_search(&selection.head).is_ok()
+    };
+    if doc
+        .selections()
+        .iter()
+        .all(|selection| steps_over(rope, selection))
+    {
+        let heads: Vec<usize> = doc.selections().iter().map(|s| s.head).collect();
+        for head in heads {
+            doc.untrack_auto_closer(head);
+        }
         move_heads(doc, false, |_, selection| selection.head + 1);
         return true;
     }
     let opens = closer_of(ch, quotes);
-    let skip = is_closer(ch, quotes);
     let mut previous_end = None;
-    edit_each(doc, EditKind::Typing, |rope, selection| {
+    // Selections (by id) that typed a closer of their own, and that stepped over one.
+    let mut closed = Vec::new();
+    let mut stepped = Vec::new();
+    let edited = edit_each(doc, EditKind::Typing, |rope, selection| {
         // Only the first cursor on a line outdents it: a later one's outdent would reach
         // back over the earlier cursor's edit, overlap it and garble the line.
         let floor = previous_end.replace(selection.end());
         // A cursor already before its closer steps over it, even when other cursors
         // insert: a no-op change carrying the cursor one char forward.
-        if skip && selection.is_empty() && char_at(rope, selection.head) == Some(ch) {
+        if steps_over(rope, selection) {
+            stepped.push(selection.id);
             return Some(Edit {
                 range: selection.head..selection.head,
                 text: String::new(),
@@ -272,6 +287,7 @@ pub fn type_char(doc: &mut Document, ch: char) -> bool {
                 || char_before(rope, selection.head)
                     .is_none_or(|prev| !is_word_char(prev) && prev != ch && prev != '\\');
             if before_ok && quote_ok {
+                closed.push(selection.id);
                 return Some(Edit {
                     range: selection.range(),
                     text: format!("{ch}{close}"),
@@ -291,7 +307,23 @@ pub fn type_char(doc: &mut Document, ch: char) -> bool {
             ));
         }
         Some(Edit::replace(selection.range(), ch.to_string()))
-    })
+    });
+    // Each closer typed sits right at its cursor; each stepped over, right before it.
+    closed.sort_unstable();
+    stepped.sort_unstable();
+    let placed: Vec<(u64, usize)> = doc.selections().iter().map(|s| (s.id, s.head)).collect();
+    for &(id, head) in &placed {
+        if stepped.binary_search(&id).is_ok() {
+            doc.untrack_auto_closer(head.saturating_sub(1));
+        }
+    }
+    doc.track_auto_closers(
+        placed
+            .iter()
+            .filter(|(id, _)| closed.binary_search(id).is_ok())
+            .map(|&(_, head)| head),
+    );
+    edited
 }
 
 /// Enter: the new line keeps the indentation, gains a level after an opening bracket (or
@@ -341,17 +373,21 @@ pub fn newline(doc: &mut Document) -> bool {
 }
 
 /// Backspace: the selection, else the char before. Inside an empty bracket or quote pair
-/// both go; in leading spaces, back to the previous indent stop.
+/// whose closer the editor typed itself both go; in leading spaces, back to the previous
+/// indent stop.
 pub fn backspace(doc: &mut Document) -> bool {
     let quotes = doc.language().map_or("", |language| language.quotes);
     let unit = doc.indent();
+    let closers = doc.auto_closers().to_vec();
     edit_each(doc, EditKind::Deleting, |rope, selection| {
         if !selection.is_empty() {
             return Some(Edit::delete(selection.range()));
         }
         let head = selection.head;
         let before = char_before(rope, head)?;
-        if closer_of(before, quotes).is_some_and(|close| char_at(rope, head) == Some(close)) {
+        if closers.binary_search(&head).is_ok()
+            && closer_of(before, quotes).is_some_and(|close| char_at(rope, head) == Some(close))
+        {
             return Some(Edit::delete(head - 1..head + 1));
         }
         if !unit.tabs
@@ -1337,18 +1373,71 @@ mod tests {
         );
     }
 
+    /// `doc` after typing each char of `keys` in turn.
+    fn typed(mut doc: Document, keys: &str) -> String {
+        for ch in keys.chars() {
+            type_char(&mut doc, ch);
+        }
+        shown(&doc)
+    }
+
     #[test]
-    fn a_closer_should_be_typed_over() {
-        let mut doc = doc("f(|)");
-        type_char(&mut doc, ')');
-        assert_eq!(shown(&doc), "f()|");
+    fn a_closer_should_be_typed_over_only_when_the_editor_typed_it() {
+        // VS Code's "auto": the `)` already in the file is the user's, so `)` is typed.
+        assert_eq!(
+            (typed(doc("f|"), "(x)"), typed(doc("f(|)"), ")")),
+            ("f(x)|".to_owned(), "f()|)".to_owned())
+        );
     }
 
     #[test]
     fn type_char_should_type_over_per_cursor_when_mixed() {
-        let mut doc = doc("|x (|)");
+        let mut doc = doc("|x f|");
+        type_char(&mut doc, '(');
+        assert_eq!(shown(&doc), "(|x f(|)");
         type_char(&mut doc, ')');
-        assert_eq!(shown(&doc), ")|x ()|");
+        assert_eq!(shown(&doc), "()|x f()|");
+    }
+
+    #[test]
+    fn auto_closed_pairs_should_work_at_every_cursor() {
+        let mut doc = js("a = |\nb = |");
+        assert_eq!(
+            typed_more(&mut doc, "[\"x\"]"),
+            "a = [\"x\"]|\nb = [\"x\"]|"
+        );
+        let mut doc = js("a|\nb|");
+        type_char(&mut doc, '(');
+        backspace(&mut doc);
+        assert_eq!(shown(&doc), "a|\nb|");
+    }
+
+    fn typed_more(doc: &mut Document, keys: &str) -> String {
+        for ch in keys.chars() {
+            type_char(doc, ch);
+        }
+        shown(doc)
+    }
+
+    #[test]
+    fn a_closer_should_not_be_typed_over_once_the_cursor_left_its_line() {
+        let mut doc = doc("f|\ng");
+        type_char(&mut doc, '(');
+        let closer = doc.selections().primary().head;
+        doc.set_selections(Selections::single(Selection::cursor(5)));
+        doc.set_selections(Selections::single(Selection::cursor(closer)));
+        type_char(&mut doc, ')');
+        assert_eq!(shown(&doc), "f()|)\ng");
+    }
+
+    #[test]
+    fn a_typed_over_closer_should_not_be_typed_over_again() {
+        let mut doc = doc("f|");
+        type_char(&mut doc, '(');
+        type_char(&mut doc, ')');
+        doc.set_selections(Selections::single(Selection::cursor(2)));
+        type_char(&mut doc, ')');
+        assert_eq!(shown(&doc), "f()|)");
     }
 
     #[test]
@@ -1403,7 +1492,8 @@ mod tests {
 
     #[test]
     fn backspace_should_delete_an_empty_pair_and_indent_stops() {
-        let mut pair = doc("f(|)");
+        let mut pair = doc("f|");
+        type_char(&mut pair, '(');
         backspace(&mut pair);
         // Indented by 4: from 6 spaces in, back to the stop at 4.
         let mut stops = doc("    a\n        b\n      |x");
@@ -1411,6 +1501,22 @@ mod tests {
         assert_eq!(
             (shown(&pair), shown(&stops)),
             ("f|".to_owned(), "    a\n        b\n    |x".to_owned())
+        );
+    }
+
+    #[test]
+    fn backspace_should_keep_a_closer_the_user_typed() {
+        let mut in_file = doc("f(|)");
+        backspace(&mut in_file);
+        let mut by_hand = doc("f|");
+        type_char(&mut by_hand, '(');
+        delete(&mut by_hand);
+        type_char(&mut by_hand, ')');
+        move_heads(&mut by_hand, false, |_, selection| selection.head - 1);
+        backspace(&mut by_hand);
+        assert_eq!(
+            (shown(&in_file), shown(&by_hand)),
+            ("f|)".to_owned(), "f|)".to_owned())
         );
     }
 
