@@ -50,6 +50,25 @@ const SETTLE: Duration = Duration::from_millis(50);
 /// The longest one is held back while changes keep coming, so typing without a pause still
 /// reaches the server.
 const SETTLE_MAX: Duration = Duration::from_millis(250);
+
+/// How long whole-text changes are held back: [`SETTLE`] and [`SETTLE_MAX`], but for tests
+/// that must not depend on how fast a loaded machine gets from one send to the next.
+#[derive(Clone, Copy, Debug)]
+struct Settle {
+    /// Held this long after the latest change.
+    quiet: Duration,
+    /// But never longer than this after the first one held.
+    max: Duration,
+}
+
+impl Default for Settle {
+    fn default() -> Self {
+        Self {
+            quiet: SETTLE,
+            max: SETTLE_MAX,
+        }
+    }
+}
 /// What a request that can't be answered any more fails with.
 pub const STOPPED: &str = "the language server stopped; check the status bar for details";
 /// LSP's code for a request the server dropped because the document changed under it.
@@ -193,6 +212,16 @@ impl Client {
         root: &Path,
         path: &OsStr,
     ) -> io::Result<(Self, async_mpsc::UnboundedReceiver<Event>)> {
+        Self::start_settling(program, args, root, path, Settle::default())
+    }
+
+    fn start_settling(
+        program: &Path,
+        args: &[&str],
+        root: &Path,
+        path: &OsStr,
+        settle: Settle,
+    ) -> io::Result<(Self, async_mpsc::UnboundedReceiver<Event>)> {
         let mut child = Command::new(program)
             .args(args)
             .current_dir(root)
@@ -224,7 +253,7 @@ impl Client {
 
         thread::Builder::new()
             .name(format!("lsp-write {name}"))
-            .spawn(move || write_out(stdin, &outgoing_rx))?;
+            .spawn(move || write_out(stdin, &outgoing_rx, settle))?;
 
         keep_stderr(&name, stderr, Arc::clone(&tail))?;
 
@@ -537,7 +566,7 @@ fn flush(held: &mut Vec<Whole>, stdin: &mut impl io::Write) -> io::Result<()> {
 /// The writer thread's work: writes what it is handed, in order, holding whole-text changes
 /// back (see [`Client::change_whole`]). Ends when the server stops reading, or once the
 /// client and everything holding a sender are gone, after writing what it still held.
-fn write_out(mut stdin: impl io::Write, outgoing: &mpsc::Receiver<Outgoing>) {
+fn write_out(mut stdin: impl io::Write, outgoing: &mpsc::Receiver<Outgoing>, settle: Settle) {
     // Held changes, one per document, in the order they were first held, and when the
     // oldest of them must go.
     let mut held: Vec<Whole> = Vec::new();
@@ -561,7 +590,7 @@ fn write_out(mut stdin: impl io::Write, outgoing: &mpsc::Receiver<Outgoing>) {
                     Some(old) => *old = change,
                     None => held.push(change),
                 }
-                due = Some((now + SETTLE).min(held_since + SETTLE_MAX));
+                due = Some((now + settle.quiet).min(held_since + settle.max));
                 Ok(())
             }
             // Anything else may be about the held text (a completion at the place just
@@ -799,14 +828,22 @@ done
     }
 
     fn start_fake(dir: &Path) -> (Client, async_mpsc::UnboundedReceiver<Event>, PathBuf) {
+        start_fake_settling(dir, Settle::default())
+    }
+
+    fn start_fake_settling(
+        dir: &Path,
+        settle: Settle,
+    ) -> (Client, async_mpsc::UnboundedReceiver<Event>, PathBuf) {
         let script = dir.join("server.sh");
         std::fs::write(&script, FAKE_SERVER).unwrap();
         let grandchild = dir.join("grandchild.pid");
-        let (client, events) = Client::start(
+        let (client, events) = Client::start_settling(
             Path::new("/bin/bash"),
             &[script.to_str().unwrap(), grandchild.to_str().unwrap()],
             dir,
             &OsString::from("/bin:/usr/bin"),
+            settle,
         )
         .unwrap();
         (client, events, grandchild)
@@ -1015,7 +1052,13 @@ done
     #[test]
     fn whole_text_changes_should_settle_into_one_sent_before_what_follows() {
         let dir = scratch("settle");
-        let (client, _events, grandchild) = start_fake(&dir);
+        // Held far longer than the sends below take even on a loaded machine: only the
+        // request lets the changes go, so what goes and in what order is all the test sees.
+        let settle = Settle {
+            quiet: Duration::from_secs(60),
+            max: Duration::from_secs(60),
+        };
+        let (client, _events, grandchild) = start_fake_settling(&dir, settle);
         client.change_whole("file:///a", 1, Rope::from("a1"));
         client.change_whole("file:///b", 1, Rope::from("b1"));
         client.change_whole("file:///a", 2, Rope::from("a2"));

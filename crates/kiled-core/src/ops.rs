@@ -50,8 +50,18 @@ impl Edit {
 fn edit_each(
     doc: &mut Document,
     kind: EditKind,
-    mut f: impl FnMut(&Rope, &Selection) -> Option<Edit>,
+    f: impl FnMut(&Rope, &Selection) -> Option<Edit>,
 ) -> bool {
+    edit_each_placed(doc, kind, f).0
+}
+
+/// [`edit_each`], also saying where each edit (in the order `f` returned them) starts in
+/// the new text: by position, which holds even when cursors merge and their ids go.
+fn edit_each_placed(
+    doc: &mut Document,
+    kind: EditKind,
+    mut f: impl FnMut(&Rope, &Selection) -> Option<Edit>,
+) -> (bool, Vec<usize>) {
     let rope = doc.rope();
     let planned: Vec<(Selection, Option<Edit>)> = doc
         .selections()
@@ -66,7 +76,8 @@ fn edit_each(
             text: edit.text.clone(),
         })
         .collect();
-    doc.transact(changes, kind, |changes, before| {
+    let mut placed = Vec::new();
+    let edited = doc.transact(changes, kind, |changes, before| {
         // Mapped in two sorted batches, one pass over the changes each: with a thousand
         // cursors, mapping each offset on its own walks the changes a thousand times.
         let starts: Vec<usize> = planned
@@ -78,7 +89,8 @@ fn edit_each(
             .filter(|(_, edit)| edit.is_none())
             .flat_map(|(selection, _)| [selection.start(), selection.end()])
             .collect();
-        let mut starts = edit::map_sorted(changes, &starts, Bias::Before).into_iter();
+        placed = edit::map_sorted(changes, &starts, Bias::Before);
+        let mut starts = placed.iter().copied();
         let mut ends = edit::map_sorted(changes, &ends, Bias::After).into_iter();
         let selections = planned
             .iter()
@@ -107,7 +119,8 @@ fn edit_each(
             })
             .collect();
         Selections::from_vec(selections, before.next_id())
-    })
+    });
+    (edited, placed)
 }
 
 /// Maps selections through line-start edits (indent, comment): a cursor moves with the text
@@ -231,7 +244,7 @@ pub fn type_char(doc: &mut Document, ch: char) -> bool {
     let unit = doc.indent();
     let rope = doc.rope();
     // Usually empty, and never more than a few per cursor.
-    let closers = doc.auto_closers().to_vec();
+    let closers = doc.auto_closers();
     let skip = is_closer(ch, quotes);
     let steps_over = |rope: &Rope, selection: &Selection| {
         skip && selection.is_empty()
@@ -252,17 +265,17 @@ pub fn type_char(doc: &mut Document, ch: char) -> bool {
     }
     let opens = closer_of(ch, quotes);
     let mut previous_end = None;
-    // Selections (by id) that typed a closer of their own, and that stepped over one.
-    let mut closed = Vec::new();
-    let mut stepped = Vec::new();
-    let edited = edit_each(doc, EditKind::Typing, |rope, selection| {
+    // What each edit did, in order: tracked by where the edit lands rather than by the
+    // cursor's id, which goes when cursors merge.
+    let mut did = Vec::new();
+    let (edited, placed) = edit_each_placed(doc, EditKind::Typing, |rope, selection| {
         // Only the first cursor on a line outdents it: a later one's outdent would reach
         // back over the earlier cursor's edit, overlap it and garble the line.
         let floor = previous_end.replace(selection.end());
         // A cursor already before its closer steps over it, even when other cursors
         // insert: a no-op change carrying the cursor one char forward.
         if steps_over(rope, selection) {
-            stepped.push(selection.id);
+            did.push(Did::Stepped);
             return Some(Edit {
                 range: selection.head..selection.head,
                 text: String::new(),
@@ -274,6 +287,7 @@ pub fn type_char(doc: &mut Document, ch: char) -> bool {
             if !selection.is_empty() {
                 let inner = rope.slice(selection.range()).to_string();
                 let len = len_chars(&inner);
+                did.push(Did::Typed);
                 return Some(Edit {
                     range: selection.range(),
                     text: format!("{ch}{inner}{close}"),
@@ -287,7 +301,7 @@ pub fn type_char(doc: &mut Document, ch: char) -> bool {
                 || char_before(rope, selection.head)
                     .is_none_or(|prev| !is_word_char(prev) && prev != ch && prev != '\\');
             if before_ok && quote_ok {
-                closed.push(selection.id);
+                did.push(Did::Closed);
                 return Some(Edit {
                     range: selection.range(),
                     text: format!("{ch}{close}"),
@@ -301,29 +315,34 @@ pub fn type_char(doc: &mut Document, ch: char) -> bool {
             && let Some((line_start, before)) = blank_before(rope, selection.head)
             && floor.is_none_or(|floor| floor < line_start)
         {
+            did.push(Did::Typed);
             return Some(Edit::replace(
                 line_start..selection.head,
                 format!("{}{ch}", outdented(&before, unit)),
             ));
         }
+        did.push(Did::Typed);
         Some(Edit::replace(selection.range(), ch.to_string()))
     });
-    // Each closer typed sits right at its cursor; each stepped over, right before it.
-    closed.sort_unstable();
-    stepped.sort_unstable();
-    let placed: Vec<(u64, usize)> = doc.selections().iter().map(|s| (s.id, s.head)).collect();
-    for &(id, head) in &placed {
-        if stepped.binary_search(&id).is_ok() {
-            doc.untrack_auto_closer(head.saturating_sub(1));
+    // A closer typed sits just after where its edit starts (the opener); one stepped over,
+    // right where its empty edit is.
+    let mut closers = Vec::new();
+    for (did, start) in did.into_iter().zip(placed) {
+        match did {
+            Did::Closed => closers.push(start + 1),
+            Did::Stepped => doc.untrack_auto_closer(start),
+            Did::Typed => {}
         }
     }
-    doc.track_auto_closers(
-        placed
-            .iter()
-            .filter(|(id, _)| closed.binary_search(id).is_ok())
-            .map(|&(_, head)| head),
-    );
+    doc.track_auto_closers(closers);
     edited
+}
+
+/// What [`type_char`] did at one cursor.
+enum Did {
+    Typed,
+    Closed,
+    Stepped,
 }
 
 /// Enter: the new line keeps the indentation, gains a level after an opening bracket (or
@@ -378,7 +397,7 @@ pub fn newline(doc: &mut Document) -> bool {
 pub fn backspace(doc: &mut Document) -> bool {
     let quotes = doc.language().map_or("", |language| language.quotes);
     let unit = doc.indent();
-    let closers = doc.auto_closers().to_vec();
+    let closers = doc.auto_closers();
     edit_each(doc, EditKind::Deleting, |rope, selection| {
         if !selection.is_empty() {
             return Some(Edit::delete(selection.range()));
@@ -1420,14 +1439,49 @@ mod tests {
     }
 
     #[test]
-    fn a_closer_should_not_be_typed_over_once_the_cursor_left_its_line() {
-        let mut doc = doc("f|\ng");
+    fn a_closer_should_not_be_typed_over_once_the_cursor_left_the_pair() {
+        // Home, End, Left: back inside, but the pair was forgotten on the way out.
+        let mut doc = doc("f|");
         type_char(&mut doc, '(');
-        let closer = doc.selections().primary().head;
-        doc.set_selections(Selections::single(Selection::cursor(5)));
-        doc.set_selections(Selections::single(Selection::cursor(closer)));
+        doc.set_selections(Selections::single(Selection::cursor(0)));
+        doc.set_selections(Selections::single(Selection::cursor(3)));
+        doc.set_selections(Selections::single(Selection::cursor(2)));
         type_char(&mut doc, ')');
-        assert_eq!(shown(&doc), "f()|)\ng");
+        assert_eq!(shown(&doc), "f()|)");
+    }
+
+    #[test]
+    fn a_closer_should_not_be_typed_over_once_text_was_selected() {
+        let mut doc = doc("f|");
+        type_char(&mut doc, '(');
+        type_char(&mut doc, 'x');
+        doc.set_selections(Selections::single(Selection::new(3, 2)));
+        doc.set_selections(Selections::single(Selection::cursor(3)));
+        type_char(&mut doc, ')');
+        assert_eq!(shown(&doc), "f(x)|)");
+    }
+
+    #[test]
+    fn a_closer_should_be_typed_over_from_another_line_inside_its_pair() {
+        let mut doc = rust("fn f() |");
+        type_char(&mut doc, '{');
+        newline(&mut doc);
+        assert_eq!(shown(&doc), "fn f() {\n    |\n}");
+        // Down to the start of the closer's line: still inside the pair.
+        let closer = doc.rope().len_chars() - 1;
+        doc.set_selections(Selections::single(Selection::cursor(closer)));
+        type_char(&mut doc, '}');
+        assert_eq!(shown(&doc), "fn f() {\n    \n}|");
+    }
+
+    #[test]
+    fn a_closer_should_be_typed_over_after_undoing_text_typed_before_it() {
+        let mut doc = doc("f|");
+        typed_more(&mut doc, "(a b");
+        doc.undo();
+        assert_eq!(shown(&doc), "f(a |)");
+        type_char(&mut doc, ')');
+        assert_eq!(shown(&doc), "f(a )|");
     }
 
     #[test]

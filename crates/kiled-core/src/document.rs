@@ -207,6 +207,13 @@ fn column_window(rope: &Rope, line: Range<usize>, cols: &Range<usize>, tab: usiz
     first.saturating_sub(HIGHLIGHT_MARGIN).max(line.start)..(end + HIGHLIGHT_MARGIN).min(line.end)
 }
 
+/// A bracket or quote pair the editor closed itself: where its opener and closer are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoPair {
+    open: usize,
+    close: usize,
+}
+
 /// Changes that undo or redo together.
 #[derive(Debug)]
 struct Step {
@@ -275,11 +282,12 @@ pub struct Document {
     /// Places handed out by [`Self::anchor`], sorted by offset, moved by every edit.
     anchors: Vec<(AnchorId, usize)>,
     next_anchor: u64,
-    /// Closers the editor typed itself after an opener (offsets, sorted): only these are
-    /// typed over or deleted with their opener, as VS Code's `autoClosingOvertype` and
-    /// `autoClosingDelete` ("auto") have it. A closer stops counting once edited, or once no
-    /// cursor is on its line.
-    auto_closers: Vec<usize>,
+    /// Pairs whose closer the editor typed itself after the opener (sorted by closer): only
+    /// these closers are typed over or deleted with their opener, as VS Code's
+    /// `autoClosingOvertype` and `autoClosingDelete` ("auto") have it. A pair stops counting
+    /// once either char is edited, or once no cursor is inside it (see
+    /// [`Self::keep_pairs_around_cursors`]).
+    auto_pairs: Vec<AutoPair>,
     /// IME preedit: in the text, but in neither the undo history nor the server's log until
     /// it is committed.
     marked: Option<Range<usize>>,
@@ -327,7 +335,7 @@ impl Document {
             diagnostics: Vec::new(),
             anchors: Vec::new(),
             next_anchor: 0,
-            auto_closers: Vec::new(),
+            auto_pairs: Vec::new(),
             marked: None,
             mixed,
             long_lines: false,
@@ -377,54 +385,73 @@ impl Document {
             ..*selection
         });
         self.selections = selections;
-        self.keep_closers_near_cursors();
+        self.keep_pairs_around_cursors();
     }
 
-    /// Drops the auto-inserted closers on lines no cursor is on: once the cursor has left,
-    /// a closer is just text, as VS Code forgets them.
-    fn keep_closers_near_cursors(&mut self) {
-        if self.auto_closers.is_empty() {
+    /// VS Code's rule for forgetting auto-closed pairs: one is kept only while every
+    /// selection is empty and some cursor is inside it (after the opener, up to and on the
+    /// closer), so Enter between `{}` keeps it across lines, but Home, a click elsewhere or
+    /// selecting text makes its closer just text. Each cursor of a multi-cursor edit keeps
+    /// its own pair.
+    fn keep_pairs_around_cursors(&mut self) {
+        if self.auto_pairs.is_empty() {
             return;
         }
-        let rope = &self.rope;
-        // Selections are sorted and don't overlap, so their heads, and lines, are sorted.
-        let lines: Vec<usize> = self
-            .selections
-            .iter()
-            .map(|selection| rope.char_to_line(selection.head))
-            .collect();
-        let len = rope.len_chars();
-        self.auto_closers
-            .retain(|&at| at < len && lines.binary_search(&rope.char_to_line(at)).is_ok());
+        let all = self.selections.as_slice();
+        if all.iter().any(|selection| !selection.is_empty()) {
+            self.auto_pairs.clear();
+            return;
+        }
+        // All empty, sorted and apart: the heads are sorted, so the first cursor past the
+        // opener is the only one to check.
+        let len = self.rope.len_chars();
+        self.auto_pairs.retain(|pair| {
+            let first_after = all.partition_point(|selection| selection.head <= pair.open);
+            pair.close < len
+                && all
+                    .get(first_after)
+                    .is_some_and(|selection| selection.head <= pair.close)
+        });
     }
 
     /// The closers the editor typed itself and still tracks (offsets, sorted): the ones
     /// typing the closer steps over and Backspace deletes with their opener.
     #[must_use]
-    pub fn auto_closers(&self) -> &[usize] {
-        &self.auto_closers
+    pub fn auto_closers(&self) -> Vec<usize> {
+        self.auto_pairs.iter().map(|pair| pair.close).collect()
     }
 
     /// Whether the char at `offset` is a closer the editor typed itself.
     #[must_use]
     pub fn is_auto_closer(&self, offset: usize) -> bool {
-        self.auto_closers.binary_search(&offset).is_ok()
+        self.auto_pair_at(offset).is_ok()
     }
 
-    /// Notes the chars at `offsets` as closers the editor just typed itself.
+    fn auto_pair_at(&self, close: usize) -> Result<usize, usize> {
+        self.auto_pairs
+            .binary_search_by_key(&close, |pair| pair.close)
+    }
+
+    /// Notes the chars at `offsets` as closers the editor just typed itself, each right
+    /// after its opener.
     pub fn track_auto_closers(&mut self, offsets: impl IntoIterator<Item = usize>) {
         let len = self.rope.len_chars();
-        self.auto_closers
-            .extend(offsets.into_iter().filter(|&at| at < len));
-        self.auto_closers.sort_unstable();
-        self.auto_closers.dedup();
-        self.keep_closers_near_cursors();
+        for close in offsets {
+            if close == 0 || close >= len {
+                continue;
+            }
+            if let Err(index) = self.auto_pair_at(close) {
+                let open = close - 1;
+                self.auto_pairs.insert(index, AutoPair { open, close });
+            }
+        }
+        self.keep_pairs_around_cursors();
     }
 
     /// Stops tracking the closer at `offset`: it was typed over.
     pub fn untrack_auto_closer(&mut self, offset: usize) {
-        if let Ok(index) = self.auto_closers.binary_search(&offset) {
-            self.auto_closers.remove(index);
+        if let Ok(index) = self.auto_pair_at(offset) {
+            self.auto_pairs.remove(index);
         }
     }
 
@@ -746,23 +773,26 @@ impl Document {
                 *offset = mapped;
             }
         }
-        if !self.auto_closers.is_empty() {
-            // A closer a change touches is no longer the one the editor typed. Changes and
-            // closers are both sorted: a change ending at or before a closer can't touch it
-            // or any later one.
-            let mut next = 0;
-            self.auto_closers.retain(|&at| {
-                while changes
-                    .get(next)
-                    .is_some_and(|change| change.range.end <= at)
-                {
-                    next += 1;
-                }
+        if !self.auto_pairs.is_empty() {
+            // A pair a change touches (either char) is no longer the one the editor typed.
+            // Changes are sorted and apart, so the one that could cover a char is found by
+            // halving; there are only ever a few pairs.
+            let touched = |at: usize| {
+                let next = changes.partition_point(|change| change.range.end <= at);
                 changes
                     .get(next)
-                    .is_none_or(|change| change.range.start > at)
-            });
-            self.auto_closers = edit::map_sorted(changes, &self.auto_closers, Bias::After);
+                    .is_some_and(|change| change.range.start <= at)
+            };
+            self.auto_pairs
+                .retain(|pair| !touched(pair.open) && !touched(pair.close));
+            // Closers are sorted; openers of nested pairs aren't, which only costs speed.
+            let opens: Vec<usize> = self.auto_pairs.iter().map(|pair| pair.open).collect();
+            let closes: Vec<usize> = self.auto_pairs.iter().map(|pair| pair.close).collect();
+            let opens = edit::map_sorted(changes, &opens, Bias::After);
+            let closes = edit::map_sorted(changes, &closes, Bias::After);
+            for ((pair, open), close) in self.auto_pairs.iter_mut().zip(opens).zip(closes) {
+                *pair = AutoPair { open, close };
+            }
         }
         inverse
     }
@@ -838,8 +868,8 @@ impl Document {
             return false;
         };
         self.undo_bytes -= entry.bytes;
-        // An undone or redone closer is text from the history, not one just typed.
-        self.auto_closers.clear();
+        // Tracked pairs the undo touches go in `apply`; the rest stay, so undoing the word
+        // typed inside `f(…)` still lets `)` step over.
         for step in entry.steps.iter().rev() {
             self.apply(&step.inverse, true);
         }
@@ -860,7 +890,6 @@ impl Document {
         let Some(mut entry) = self.redo.pop() else {
             return false;
         };
-        self.auto_closers.clear();
         for step in &entry.steps {
             self.apply(&step.forward, true);
         }
@@ -1859,28 +1888,54 @@ mod tests {
     }
 
     #[test]
-    fn auto_closers_should_move_with_edits_and_go_when_edited_or_left() {
+    fn auto_pairs_should_move_with_edits_and_go_when_edited_or_left() {
         let mut doc = doc("f()\ng()\n");
         doc.set_selections(Selections::single(Selection::cursor(2)));
         doc.track_auto_closers([2, 6]);
-        // The closer on a line without a cursor isn't kept.
+        // The pair no cursor is inside isn't kept.
         assert_eq!(doc.auto_closers(), [2]);
-        edit_at(&mut doc, 0..0, "x");
-        doc.set_selections(Selections::single(Selection::cursor(3)));
+        // Text before the pair moves it, and the cursor with it.
+        doc.transact(
+            vec![Change {
+                range: 0..0,
+                text: "x".into(),
+            }],
+            EditKind::Other,
+            |_, _| Selections::single(Selection::cursor(3)),
+        );
         assert!(doc.is_auto_closer(3));
-        // Typing right before it keeps it, past the text.
+        // Typing right before the closer keeps it, past the text.
         edit_at(&mut doc, 3..3, "a");
         assert_eq!(doc.auto_closers(), [4]);
         // Replacing it makes it the user's.
         edit_at(&mut doc, 4..5, ")");
         assert_eq!(doc.auto_closers(), [0usize; 0]);
-        // So does the cursor leaving its line, and undo.
+        // So does replacing the opener.
+        doc.set_selections(Selections::single(Selection::cursor(4)));
         doc.track_auto_closers([4]);
-        doc.set_selections(Selections::single(Selection::cursor(7)));
+        edit_at(&mut doc, 3..4, "[");
         assert_eq!(doc.auto_closers(), [0usize; 0]);
+        // The cursor leaving the pair, even onto its opener, forgets it.
+        doc.track_auto_closers([4]);
         doc.set_selections(Selections::single(Selection::cursor(3)));
-        doc.track_auto_closers([4]);
-        doc.undo();
         assert_eq!(doc.auto_closers(), [0usize; 0]);
+        // So does any selection that isn't empty, even inside the pair.
+        doc.set_selections(Selections::single(Selection::cursor(4)));
+        doc.track_auto_closers([4]);
+        doc.set_selections(Selections::single(Selection::new(4, 3)));
+        assert_eq!(doc.auto_closers(), [0usize; 0]);
+    }
+
+    #[test]
+    fn auto_pairs_should_survive_an_undo_that_leaves_them_alone() {
+        let mut doc = doc("f(a b)");
+        doc.set_selections(Selections::single(Selection::cursor(5)));
+        doc.track_auto_closers([5]);
+        edit_at(&mut doc, 5..5, "c");
+        assert_eq!(doc.auto_closers(), [6]);
+        doc.undo();
+        assert_eq!(doc.auto_closers(), [5]);
+        doc.redo();
+        assert_eq!(doc.auto_closers(), [6]);
     }
 }
