@@ -201,13 +201,19 @@ commands! {
     SelectWordRight: "select_word_right", "Select Word Right", Cursor, Editor,
         e::SelectWordRight, ["shift-alt-right"];
     MoveToLineStart: "move_to_line_start", "Line Start", Cursor, Editor, e::MoveToLineStart,
-        ["cmd-left", "home", "ctrl-a"];
+        ["cmd-left", "home"];
     MoveToLineEnd: "move_to_line_end", "Line End", Cursor, Editor, e::MoveToLineEnd,
         ["cmd-right", "end", "ctrl-e"];
     SelectToLineStart: "select_to_line_start", "Select to Line Start", Cursor, Editor,
         e::SelectToLineStart, ["cmd-shift-left", "shift-home"];
     SelectToLineEnd: "select_to_line_end", "Select to Line End", Cursor, Editor,
         e::SelectToLineEnd, ["cmd-shift-right", "shift-end"];
+    // ⌃A is column 1 in VS Code on macOS, as in every Cocoa text field; Home and ⌘← stop
+    // at the first non-blank first.
+    MoveToLineBeginning: "move_to_line_beginning", "Line Beginning", Cursor, Editor,
+        e::MoveToLineBeginning, ["ctrl-a"];
+    SelectToLineBeginning: "select_to_line_beginning", "Select to Line Beginning", Cursor,
+        Editor, e::SelectToLineBeginning, [];
     MoveToStart: "move_to_start", "Top", Cursor, Editor, e::MoveToStart, ["cmd-up"];
     MoveToEnd: "move_to_end", "Bottom", Cursor, Editor, e::MoveToEnd, ["cmd-down"];
     SelectToStart: "select_to_start", "Select to Top", Cursor, Editor, e::SelectToStart,
@@ -740,7 +746,7 @@ mod tests {
         let (table, _) = resolve(Some(&clear_command(&rebound, Command::MoveToLineStart)));
         assert_eq!(
             keys_for(&table, Command::MoveToLineStart),
-            vec!["cmd-left", "home", "ctrl-a"]
+            vec!["cmd-left", "home"]
         );
     }
 

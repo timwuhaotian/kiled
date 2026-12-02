@@ -35,10 +35,9 @@ pub(crate) fn char_before(rope: &Rope, offset: usize) -> Option<char> {
     offset.checked_sub(1).map(|before| rope.char(before))
 }
 
-/// One char left; a selection collapses to its start instead, unless extending. Takes the
-/// text only to match [`right`]'s signature.
+/// One char left; a selection collapses to its start instead, unless extending.
 #[must_use]
-pub fn left(_rope: &Rope, selection: &Selection, extend: bool) -> usize {
+pub fn left(selection: &Selection, extend: bool) -> usize {
     if !extend && !selection.is_empty() {
         selection.start()
     } else {

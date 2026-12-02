@@ -28,6 +28,11 @@ const TEMP_TRIES: u32 = 16;
 /// How many numbered names the Trash tries before giving up.
 const TRASH_TRIES: u32 = 10_000;
 
+/// The largest file [`disk_state`] reads to see through a ctime that moved alone. It runs on
+/// the UI thread when the window comes forward: reading and hashing a file of hundreds of
+/// megabytes there would stall it, so a bigger one is taken as changed and the user asked.
+const REHASH_LIMIT: u64 = 16 * 1024 * 1024;
+
 /// Why a file wasn't opened.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -96,7 +101,8 @@ impl Stamp {
     }
 
     /// This stamp, for a file holding `bytes`.
-    fn holding(self, bytes: &[u8]) -> Self {
+    #[must_use]
+    pub fn holding(self, bytes: &[u8]) -> Self {
         Self {
             contents: Some(hash(bytes)),
             ..self
@@ -164,12 +170,20 @@ pub enum DiskState {
 /// How `path` compares with `stamp`, its stamp when last read or written (`None`: it
 /// never was). A file that can't be looked at for another reason (a folder on the way
 /// made unreadable) counts as unchanged, as nothing can be said about it. A file whose
-/// ctime alone moved is read, and counts as unchanged if it holds what it did.
+/// ctime alone moved is read, and counts as unchanged if it holds what it did; one over
+/// 16 MB isn't read (this runs on the UI thread) and counts as changed.
 #[must_use]
 pub fn disk_state(path: &Path, stamp: &Option<Stamp>) -> DiskState {
+    disk_state_within(path, stamp.as_ref(), REHASH_LIMIT)
+}
+
+/// [`disk_state`], reading files of up to `limit` bytes.
+fn disk_state_within(path: &Path, stamp: Option<&Stamp>, limit: u64) -> DiskState {
     match (self::stamp(path), stamp) {
         (Ok(now), Some(then)) if now == *then => DiskState::Unchanged,
-        (Ok(now), Some(then)) if now.same_but_ctime(then) && holds(path, then) => {
+        (Ok(now), Some(then))
+            if now.same_but_ctime(then) && now.len <= limit && holds(path, then) =>
+        {
             DiskState::Unchanged
         }
         (Ok(_), _) => DiskState::Changed,
@@ -279,6 +293,20 @@ pub fn save(path: &Path, contents: &str) -> io::Result<Stamp> {
     match saved.stamp {
         Some(stamp) => Ok(stamp),
         None => stamp(&saved.target).map(|stamp| stamp.holding(contents.as_bytes())),
+    }
+}
+
+impl Saved {
+    /// The stamp to keep after writing `contents`: the written file's, or failing that its
+    /// path's now, knowing the contents either way, so a later metadata-only change (an
+    /// extended attribute, a `chmod`) isn't taken for an edit.
+    #[must_use]
+    pub fn stamp_or_now(&self, contents: &str) -> Option<Stamp> {
+        self.stamp.or_else(|| {
+            stamp(&self.target)
+                .ok()
+                .map(|stamp| stamp.holding(contents.as_bytes()))
+        })
     }
 }
 
@@ -985,6 +1013,40 @@ mod tests {
                 DiskState::Changed
             )
         );
+    }
+
+    #[test]
+    fn disk_state_should_not_read_a_big_file_whose_ctime_alone_moved() {
+        let dir = scratch("ctime-big");
+        let path = dir.join("a.rs");
+        fs::write(&path, "aaaa").unwrap();
+        let loaded = Some(load_file(&path).unwrap().stamp);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            (
+                disk_state_within(&path, loaded.as_ref(), 4),
+                disk_state_within(&path, loaded.as_ref(), 3)
+            ),
+            (DiskState::Unchanged, DiskState::Changed)
+        );
+    }
+
+    #[test]
+    fn a_saves_fallback_stamp_should_know_the_contents() {
+        let dir = scratch("saved-fallback");
+        let path = dir.join("a.rs");
+        fs::write(&path, "aaa").unwrap();
+        // The written file's own stamp couldn't be had: the path's is taken instead.
+        let saved = Saved {
+            stamp: None,
+            target: path.clone(),
+            warning: None,
+        };
+        let kept = saved.stamp_or_now("aaa");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(disk_state(&path, &kept), DiskState::Unchanged);
     }
 
     #[test]

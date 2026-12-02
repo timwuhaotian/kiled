@@ -88,6 +88,8 @@ actions!(
         MoveToLineEnd,
         SelectToLineStart,
         SelectToLineEnd,
+        MoveToLineBeginning,
+        SelectToLineBeginning,
         MoveToStart,
         MoveToEnd,
         SelectToStart,
@@ -365,14 +367,12 @@ impl Editor {
     /// Records where the path led through its symlinks when it was read
     /// ([`files::Loaded::target`]): a save then refuses to write elsewhere if a link is
     /// changed meanwhile.
-    #[allow(dead_code, reason = "for the workspace to call when it opens a file")]
     pub fn set_target(&mut self, target: PathBuf) {
         self.target = Some(target);
     }
 
     /// Tells once, after opening, what reading the file changed that saving will keep: its
     /// mixed line endings (or lone `\r`) became the one ending it is saved with.
-    #[allow(dead_code, reason = "for the workspace to show after opening a file")]
     pub fn open_notice(&mut self) -> Option<String> {
         if self.notice_shown || !self.doc.had_mixed_endings() {
             return None;
@@ -479,7 +479,13 @@ impl Editor {
             .path
             .clone()
             .ok_or("Can't save an untitled file. Use Save As to choose a name and location.")?;
-        let target = self.target.clone();
+        // Nothing at the path, not even a link (deleted, as `check_disk` tells): the save
+        // makes the file again there, as for a plain file, rather than refusing because
+        // the link that led elsewhere is gone.
+        let target = match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            _ => self.target.clone(),
+        };
         let saved = self.write(&path, target.as_deref(), cx)?;
         self.saved(saved, cx);
         Ok(())
@@ -518,20 +524,22 @@ impl Editor {
     ) -> Result<files::Saved, String> {
         self.commit_marked(cx);
         let text = self.doc.text_for_save();
-        files::save_file(path, &text, target).map_err(|err| {
+        let mut saved = files::save_file(path, &text, target).map_err(|err| {
             format!(
                 "Can't save {}: {err}. Your edits are still in the editor.",
                 path.display()
             )
-        })
+        })?;
+        // Without a stamp from the written file, its path's is next best: a later change
+        // there still shows, and a metadata-only one, knowing the contents, doesn't.
+        saved.stamp = saved.stamp_or_now(&text);
+        Ok(saved)
     }
 
     /// The text was written: it is clean, the server hears of it (with the text, if it
     /// asked), and what the save couldn't keep is told.
     fn saved(&mut self, saved: files::Saved, cx: &mut Context<Self>) {
-        // Without a stamp from the written file, its path's is next best: a later change
-        // there still shows.
-        self.stamp = saved.stamp.or_else(|| files::stamp(&saved.target).ok());
+        self.stamp = saved.stamp;
         self.target = Some(saved.target);
         self.conflict = false;
         self.deleted = false;
@@ -816,19 +824,17 @@ impl Editor {
     }
 
     fn copy(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let (text, lines) = ops::copy(&self.doc);
-        write_clipboard(text, lines, cx);
+        write_clipboard(ops::copy(&self.doc), cx);
     }
 
     fn cut(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let mut copied = None;
         self.edit(cx, |doc| {
-            let (text, lines) = ops::cut(doc);
-            copied = Some((text, lines));
+            copied = Some(ops::cut(doc));
             true
         });
-        if let Some((text, lines)) = copied {
-            write_clipboard(text, lines, cx);
+        if let Some(copied) = copied {
+            write_clipboard(copied, cx);
         }
     }
 
@@ -839,9 +845,9 @@ impl Editor {
         let Some(text) = item.text() else {
             return;
         };
-        let lines = item.metadata().is_some_and(|meta| meta == WHOLE_LINES);
+        let (lines, parts) = read_clipboard_metadata(item.metadata().map(String::as_str));
         self.close_completion();
-        self.edit(cx, |doc| ops::paste(doc, &text, lines));
+        self.edit(cx, |doc| ops::paste(doc, &text, lines, parts.as_deref()));
     }
 
     fn newline(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -985,9 +991,7 @@ impl Editor {
 
     fn move_left(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.motion(cx, |doc| {
-            ops::move_heads(doc, false, |rope, selection| {
-                movement::left(rope, selection, false)
-            });
+            ops::move_heads(doc, false, |_, selection| movement::left(selection, false));
         });
     }
 
@@ -1001,9 +1005,7 @@ impl Editor {
 
     fn select_left(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.motion(cx, |doc| {
-            ops::move_heads(doc, true, |rope, selection| {
-                movement::left(rope, selection, true)
-            });
+            ops::move_heads(doc, true, |_, selection| movement::left(selection, true));
         });
     }
 
@@ -1083,6 +1085,16 @@ impl Editor {
 
     fn select_to_line_end(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.move_by(true, cx, movement::end);
+    }
+
+    /// ⌃A: column 1, whatever the indentation (VS Code's `cursorLineStart`), where Home
+    /// goes to the first non-blank first.
+    fn move_to_line_beginning(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_by(false, cx, movement::line_start);
+    }
+
+    fn select_to_line_beginning(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_by(true, cx, movement::line_start);
     }
 
     fn move_to_start(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -1541,14 +1553,43 @@ fn drag_listeners(editor: Entity<Editor>) -> impl IntoElement {
 
 /// Clipboard metadata marking whole lines copied from bare cursors.
 const WHOLE_LINES: &str = "kiled-whole-lines";
+/// Clipboard metadata prefix for a multi-cursor copy: each part's length in chars, comma
+/// separated, so a paste into as many cursors gives each its own (VS Code's
+/// `multicursorText`). Plain text from elsewhere carries none and spreads by its lines.
+const PARTS: &str = "kiled-parts:";
 
-fn write_clipboard(text: String, whole_lines: bool, cx: &mut App) {
-    let item = if whole_lines {
-        ClipboardItem::new_string_with_metadata(text, WHOLE_LINES.to_owned())
-    } else {
-        ClipboardItem::new_string(text)
+fn write_clipboard(copied: ops::Copied, cx: &mut App) {
+    let item = match clipboard_metadata(&copied) {
+        Some(meta) => ClipboardItem::new_string_with_metadata(copied.text, meta),
+        None => ClipboardItem::new_string(copied.text),
     };
     cx.write_to_clipboard(item);
+}
+
+fn clipboard_metadata(copied: &ops::Copied) -> Option<String> {
+    if copied.whole_lines {
+        return Some(WHOLE_LINES.to_owned());
+    }
+    let parts = copied.parts.as_ref()?;
+    let lengths: Vec<String> = parts.iter().map(ToString::to_string).collect();
+    Some(format!("{PARTS}{}", lengths.join(",")))
+}
+
+/// Whole lines, and a multi-cursor copy's part lengths, from the clipboard's metadata.
+fn read_clipboard_metadata(meta: Option<&str>) -> (bool, Option<Vec<usize>>) {
+    let Some(meta) = meta else {
+        return (false, None);
+    };
+    if meta == WHOLE_LINES {
+        return (true, None);
+    }
+    let parts = meta.strip_prefix(PARTS).and_then(|lengths| {
+        lengths
+            .split(',')
+            .map(|length| length.parse().ok())
+            .collect::<Option<Vec<usize>>>()
+    });
+    (false, parts)
 }
 
 macro_rules! bind {
@@ -1612,6 +1653,8 @@ fn bind_motion(root: Stateful<gpui::Div>, cx: &mut Context<Editor>) -> Stateful<
         MoveToLineEnd => move_to_line_end,
         SelectToLineStart => select_to_line_start,
         SelectToLineEnd => select_to_line_end,
+        MoveToLineBeginning => move_to_line_beginning,
+        SelectToLineBeginning => select_to_line_beginning,
         MoveToStart => move_to_start,
         MoveToEnd => move_to_end,
         SelectToStart => select_to_start,
@@ -1877,6 +1920,41 @@ pub(crate) mod tests {
         let (editor, cx) = editor_with("first\nsecond\n", None, cx);
         cx.simulate_keystrokes("cmd-c down cmd-v");
         assert_eq!(text(&editor, cx), "first\nfirst\nsecond\n");
+    }
+
+    #[gpui::test]
+    fn a_multi_cursor_copy_should_paste_one_part_per_cursor(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("a\nb c\nx y", None, cx);
+        editor.update(cx, |editor, _| {
+            editor.doc.set_selections(Selections::from_vec(
+                vec![Selection::new(0, 3), Selection::new(4, 5)],
+                0,
+            ));
+        });
+        cx.simulate_keystrokes("cmd-c");
+        editor.update(cx, |editor, _| {
+            editor.doc.set_selections(Selections::from_vec(
+                vec![Selection::cursor(6), Selection::cursor(8)],
+                0,
+            ));
+        });
+        cx.simulate_keystrokes("cmd-v");
+        // Three lines of text into two cursors: only the copy's own record of its two
+        // parts spreads it.
+        assert_eq!(text(&editor, cx), "a\nb c\na\nbx cy");
+    }
+
+    #[gpui::test]
+    fn ctrl_a_should_go_to_column_one_where_home_stops_at_the_indent(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("    ab", None, cx);
+        let head = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.doc.selections().primary().head)
+        };
+        cx.simulate_keystrokes("cmd-right home");
+        let home = head(&editor, cx);
+        cx.simulate_keystrokes("cmd-right ctrl-a");
+        let ctrl_a = head(&editor, cx);
+        assert_eq!((home, ctrl_a), (4, 0));
     }
 
     #[gpui::test]
@@ -2148,6 +2226,27 @@ pub(crate) mod tests {
         let saved = editor.update(cx, Editor::save);
         assert!(saved.is_err_and(|err| err.contains("now leads to")));
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "b\n");
+    }
+
+    #[gpui::test]
+    fn saving_a_file_whose_symlink_was_deleted_should_make_it_again(cx: &mut TestAppContext) {
+        let dir = scratch("symlink-deleted");
+        let (a, link) = (dir.join("a"), dir.join("link"));
+        std::fs::write(&a, "a\n").unwrap();
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let (editor, cx) = editor_on(&link, cx);
+        std::fs::remove_file(&link).unwrap();
+        cx.simulate_input("x");
+        let state = editor.update(cx, Editor::check_disk);
+        let saved = editor.update(cx, Editor::save);
+        assert_eq!((state, saved), (DiskState::Missing, Ok(())));
+        assert_eq!(
+            (
+                std::fs::read_to_string(&link).unwrap(),
+                std::fs::read_to_string(&a).unwrap()
+            ),
+            ("xa\n".to_owned(), "a\n".to_owned())
+        );
     }
 
     #[gpui::test]
