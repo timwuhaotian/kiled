@@ -6,6 +6,8 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.0.15 — 2026-12-03
+
 - **Quitting from the Dock or logging out asks about unsaved files**, as ⌘Q does: Cancel
   keeps Kiled open. Closing a window with changes saves the session and stops its servers.
 - **A Window menu** with Minimize (⌘M) and Zoom, and ⌘W with no tabs left closes the window,

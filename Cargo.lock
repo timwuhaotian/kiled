@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "kiled"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -2918,7 +2918,7 @@ dependencies = [
 
 [[package]]
 name = "kiled-core"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "futures",
  "ignore",

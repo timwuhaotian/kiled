@@ -2,7 +2,7 @@
 
 > 结论：先上子路径（零成本、继承主站权重），有流量后再迁 `kiled.dev`。全站静态 HTML、无框架，与 Kiled 的小体积人设一致。以下所有数字来自 `README.md` / `DESIGN.md §1/§5.4`，未编造。
 
-数据快照（写文案只用这些）：4.8 MB 下载 / 13.5 MB 安装；原生 macOS、Rust + GPUI(Metal) + tree-sitter；VS Code 按键；LSP：rust-analyzer、TypeScript 7 `tsc --lsp`、vscode-json-language-server、yaml-language-server、taplo；idle 0.00% CPU、按键 0.14–0.33 ms、首帧 ~126 ms（M4 Pro, macOS 27, release）；自动更新（SHA-256 + Developer ID + notarization）；MIT；macOS 14+ Apple Silicon only；Kil 终端的 sibling；版本 0.0.14（2026-11-30）；仓库 https://github.com/timwuhaotian/kiled。
+数据快照（写文案只用这些）：4.8 MB 下载 / 13.5 MB 安装；原生 macOS、Rust + GPUI(Metal) + tree-sitter；VS Code 按键；LSP：rust-analyzer、TypeScript 7 `tsc --lsp`、vscode-json-language-server、yaml-language-server、taplo；idle 0.00% CPU、按键 0.14–0.33 ms、首帧 ~126 ms（M4 Pro, macOS 27, release）；自动更新（SHA-256 + Developer ID + notarization）；MIT；macOS 14+ Apple Silicon only；Kil 终端的 sibling；版本 0.0.15（2026-12-03）；仓库 https://github.com/timwuhaotian/kiled。
 
 ## 1. URL 推荐
 
@@ -63,7 +63,7 @@
 
 ```html
 <title>Kiled Changelog — Latest Releases</title>
-<meta name="description" content="Kiled changelog: every release of the 13.5 MB native macOS code editor. Current version 0.0.14 — a new icon, fuzzy path completion in Go to File.">
+<meta name="description" content="Kiled changelog: every release of the 13.5 MB native macOS code editor. Current version 0.0.15 — quitting from the Dock asks about unsaved files, minified files open instantly, safer saves and updates.">
 <link rel="canonical" href="https://<you>.dev/kiled/changelog/">
 <h1>Kiled changelog</h1>
 ```
@@ -85,7 +85,7 @@
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "macOS 14 or later",
   "processorRequirements": "Apple Silicon",
-  "softwareVersion": "0.0.14",
+  "softwareVersion": "0.0.15",
   "description": "A native macOS code editor written in Rust (13.5 MB installed, 4.8 MB download). VS Code keys, tree-sitter highlighting, LSP for Rust, TypeScript, JSON, YAML and TOML, quiet auto-updates.",
   "url": "https://<you>.dev/kiled/",
   "downloadUrl": "https://raw.githubusercontent.com/timwuhaotian/kiled/main/releases/Kiled-arm64.dmg",
